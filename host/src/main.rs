@@ -314,8 +314,8 @@ fn main() {
     let _ = jit;
     #[cfg(target_os = "macos")]
     {
-        if o.adb.is_some() || o.serve.is_some() || o.cfg.net || o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() || o.afds.is_some() {
-            eprintln!("The Darwin host only supports offline headless execution.");
+        if o.serve.is_some() || o.cfg.net || o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() {
+            eprintln!("The Darwin host supports headless execution with optional loopback ADB only.");
             std::process::exit(2);
         }
     }

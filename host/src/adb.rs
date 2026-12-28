@@ -63,6 +63,8 @@ impl Adb {
     /// may live on for a while (Windows).
     pub fn keep(&self) -> String { let f = |s: Sock| { crate::os::inherit(s); s.to_string() }; std::iter::once(f(raw(&self.l))).chain(self.c.iter().filter_map(|(s, c)| { let x = c.state(); if x.is_none() { sock::shut(raw(s), 2); } x.map(|x| format!("{}:{x}", f(raw(s)))) })).collect::<Vec<_>>().join(",") }
     pub fn resume(k: &str, m: &mut Machine) -> Option<Adb> {
+        #[cfg(target_os = "macos")]
+        if !crate::os::adb_fds(k) { return None; }
         let mut v = k.split(',');
         let l: TcpListener = unsafe { back(v.next()?)? };
         let _ = l.set_nonblocking(true);

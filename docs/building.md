@@ -64,8 +64,16 @@ Use the debuggable, DEX-only fixture from `tests/hello` (built with
 has visible color variation, and neither DEX nor ARM64 was translated. It keeps
 its data, screenshot and log together under the chosen output directory.
 
-This backend is offline. ADB, browser serving, native windows, and host fault
-handling are not enabled. Use trusted APKs during this stage.
+Guest networking, browser serving, native windows, and host fault handling are
+not enabled. Use trusted APKs during this stage. Pass `--adb PORT` to opt into
+ADB on `127.0.0.1`; the rule about debuggable apps still applies.
+
+Build the Hello fixture once with `tests/apk.sh` and once with `RELEASE=1` (same
+signing key). To check installation, app switching, logs, and automation:
+
+    tests/darwin-adb.py target/x86_64-apple-darwin/quick/tinydroid \
+        /path/to/image /path/to/adb /path/to/hello-debug.apk \
+        /path/to/hello-release.apk target/darwin-adb-smoke
 
 ## Windows
 

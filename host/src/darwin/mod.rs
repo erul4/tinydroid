@@ -108,3 +108,59 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+/// Check inherited sockets before taking ownership of any raw descriptor.
+pub fn adb_fds(k: &str) -> bool {
+    fn addr(fd: i32, peer: bool) -> Option<libc::sockaddr_in> {
+        unsafe {
+            let mut a: libc::sockaddr_in = std::mem::zeroed();
+            let (p, mut n) = ((&mut a as *mut libc::sockaddr_in).cast(), std::mem::size_of_val(&a) as libc::socklen_t);
+            let r = if peer { libc::getpeername(fd, p, &mut n) } else { libc::getsockname(fd, p, &mut n) };
+            (r == 0 && n as usize == std::mem::size_of_val(&a) && a.sin_family as i32 == libc::AF_INET
+                && a.sin_addr.s_addr.to_ne_bytes() == [127, 0, 0, 1]).then_some(a)
+        }
+    }
+    fn valid(fd: i32, listening: bool) -> bool {
+        if fd <= 2 || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 { return false; }
+        // Darwin does not expose SO_ACCEPTCONN via getsockopt.
+        const TCPS_LISTEN: u8 = 1;
+        unsafe {
+            let mut state: libc::tcp_connection_info = std::mem::zeroed();
+            let mut n = std::mem::size_of_val(&state) as libc::socklen_t;
+            libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO, (&mut state as *mut libc::tcp_connection_info).cast(), &mut n) == 0
+                && n > 0 && (state.tcpi_state == TCPS_LISTEN) == listening
+        }
+    }
+    let mut fields = k.split(',');
+    let Some(l) = fields.next().and_then(|s| s.parse::<i32>().ok()) else { return false };
+    let Some(local) = addr(l, false).filter(|_| valid(l, true)) else { return false };
+    let mut seen = vec![l];
+    for field in fields {
+        let Some(fd) = field.split_once(':').and_then(|(fd, _)| fd.parse::<i32>().ok()) else { return false };
+        if seen.len() == 5 || seen.contains(&fd) || !valid(fd, false)
+            || !addr(fd, false).is_some_and(|a| a.sin_port == local.sin_port) || addr(fd, true).is_none() { return false; }
+        seen.push(fd);
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn inherited_adb_sockets_are_loopback_and_unique() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    let (l, p, c) = (listener.as_raw_fd(), peer.as_raw_fd(), client.as_raw_fd());
+    assert!(!adb_fds(&l.to_string()));
+    inherit(l);
+    inherit(p);
+    inherit(c);
+    assert!(adb_fds(&l.to_string()));
+    assert!(adb_fds(&format!("{l},{p}:state")));
+    assert!(!adb_fds(&format!("{l},{p}:state,{p}:again")));
+    assert!(!adb_fds(&format!("{l},{c}:state")));
+    let all = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    inherit(all.as_raw_fd());
+    assert!(!adb_fds(&all.as_raw_fd().to_string()));
+}
