@@ -113,6 +113,21 @@ The coordinates are pixels of the device, 720x1280 unless `--size` says somethin
 
 `tools/dev/coba.sh app.apk "SCRIPT"` does this with a new device each time and no network.
 
+### ARM64 JNI on Intel macOS
+
+Build the debug fixture with the Android SDK, `clang`, and `ld.lld` available
+to `tests/apk.sh`. The APK can also be built on Linux. Verify the library is
+present before running the Darwin smoke test:
+
+    SYS=/path/to/image tests/apk.sh tests/hello-jni target/hello-jni.apk
+    unzip -Z1 target/hello-jni.apk | grep -x lib/arm64-v8a/libhello.so
+    tests/darwin-headless.sh target/x86_64-apple-darwin/quick/tinydroid \
+        /path/to/image target/hello-jni.apk target/darwin-jni-smoke 'JNI OK: 42'
+
+The expected text is read from the debug app's view tree only after it calls
+its ARM64 JNI method. The smoke test also checks that both JITs stay off and
+that the saved PNG is not blank.
+
 ## Adding a test
 
 What an app can call belongs into `tests/suite`. A test is a name and a few lines, in the class whose subject fits best:

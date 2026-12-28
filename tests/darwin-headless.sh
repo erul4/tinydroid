@@ -1,7 +1,7 @@
 #!/bin/bash
-# Run the DEX-only Hello fixture against a prepared Android 11 image.
+# Run a Hello fixture against a prepared Android 11 image.
 set -eu
-if [ "$#" -ne 4 ]; then echo "usage: $0 BIN IMAGE HELLO.apk OUT" >&2; exit 2; fi
+if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then echo "usage: $0 BIN IMAGE HELLO.apk OUT [EXPECTED_VIEW_TEXT]" >&2; exit 2; fi
 [ "$(uname -sm)" = 'Darwin x86_64' ]
 bin=$(realpath "$1")
 image=$(realpath "$2")
@@ -11,9 +11,12 @@ cd "$4"
 run=$(mktemp -d ./hello.XXXXXX)
 cd "$run"
 echo "Smoke artifacts: $PWD"
+script='until MainActivity 20000'
+if [ -n "${5:-}" ]; then script="$script; views"; fi
+script="$script; shot hello.png; jit; cold"
 # Try to enable both translators; the Darwin host must ignore these requests.
 if TINYDROID_JIT=1 TINYDROID_DEX=all "$bin" "$apk" --sys "$image" --data "$PWD/data" --log 2 \
-    --script 'until MainActivity 20000; shot hello.png; jit; cold' > hello.log 2>&1; then
+    --script "$script" > hello.log 2>&1; then
     cat hello.log
 else
     rc=$?
@@ -21,6 +24,7 @@ else
     exit "$rc"
 fi
 grep -Eq 'Drawn\(".*MainActivity' hello.log
+if [ -n "${5:-}" ]; then grep -F ' W views: ' hello.log | grep -F -- "$5"; fi
 grep -F 'java: only interpreted' hello.log
 grep -F 'jit: off' hello.log
 grep -F 'no packing of cold memory on Darwin' hello.log
