@@ -13,7 +13,12 @@ mod ahead;
 mod parts;
 mod prog;
 mod adb;
+#[cfg(not(target_os = "macos"))]
 mod big;
+#[cfg(not(target_os = "macos"))]
+mod cold;
+#[cfg(target_os = "macos")]
+#[path = "darwin/cold.rs"]
 mod cold;
 mod console;
 mod disk;
@@ -21,23 +26,27 @@ mod fonts;
 mod link;
 mod net;
 mod one;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[path = "unix/mod.rs"]
+mod os;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[path = "darwin/mod.rs"]
 mod os;
 #[cfg(windows)]
 #[path = "win/mod.rs"]
 mod os;
 mod roam;
 mod serve;
+#[cfg_attr(target_os = "macos", path = "darwin/web.rs")]
 mod web;
 mod card;
 mod vault;
-#[cfg(all(feature = "trace", unix))]
+#[cfg(all(feature = "trace", unix, not(target_os = "macos")))]
 mod prof;
-#[cfg(all(feature = "trace", unix))]
+#[cfg(all(feature = "trace", unix, not(target_os = "macos")))]
 #[global_allocator]
 static A: prof::Prof = prof::Prof;
-#[cfg(all(not(feature = "trace"), unix))]
+#[cfg(all(not(feature = "trace"), unix, not(target_os = "macos")))]
 #[global_allocator]
 static A: big::Big<std::alloc::System> = big::Big(std::alloc::System);
 use tinydroid_core::gfx::geom::IRect;
@@ -119,7 +128,7 @@ impl Host for H {
     fn net_count(&mut self) -> [u64; 4] { self.net.count }
     fn vault(&mut self, name: &str, put: Option<&[u8]>) -> Option<Vec<u8>> { vault::keep(&self.data, name, put) }
     fn build(&self) -> Option<u64> { vault::program() }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     fn shelf(&mut self, name: &str, what: tinydroid_core::dj::kept::Shelf) -> Option<usize> { vault::shelf(&self.data, &mut self.shelf, name, what) }
     fn web(&mut self, cmd: &str) -> bool { web::tell(cmd) }
     fn web_said(&mut self) -> Option<(u32, String)> { web::said() }
@@ -135,7 +144,7 @@ fn boot(sys: &str, own: &str) -> Result<Vec<(String, &'static [u8])>, String> {
     let mut v = vec![("/system/framework/tinydroid.jar".to_string(), os::map(own)?)];
     // an image made by tools/mkimage.py has the platform code laid out by profile
     let d = format!("{sys}/system/framework");
-    if std::path::Path::new(&format!("{d}/classes.dex")).exists() { for i in 1.. { let p = format!("{d}/classes{}.dex", if i == 1 { String::new() } else { i.to_string() }); if !std::path::Path::new(&p).exists() { break; } v.push(("/system/framework/framework.jar".into(), os::map(&p)?)); #[cfg(feature = "lazy")] if std::env::var("TINYDROID_WATCH").map_or(false, |w| p.ends_with(&w)) { os::fs::WATCH.store(v.last().unwrap().1.as_ptr() as usize, std::sync::atomic::Ordering::Relaxed); } } return Ok(v); }
+    if std::path::Path::new(&format!("{d}/classes.dex")).exists() { for i in 1.. { let p = format!("{d}/classes{}.dex", if i == 1 { String::new() } else { i.to_string() }); if !std::path::Path::new(&p).exists() { break; } v.push(("/system/framework/framework.jar".into(), os::map(&p)?)); #[cfg(all(feature = "lazy", not(target_os = "macos")))] if std::env::var("TINYDROID_WATCH").map_or(false, |w| p.ends_with(&w)) { os::fs::WATCH.store(v.last().unwrap().1.as_ptr() as usize, std::sync::atomic::Ordering::Relaxed); } } return Ok(v); }
     for j in JARS {
         let d = os::map(&format!("{sys}{j}"))?;
         let z = tinydroid_core::zip::Zip::parse(d, j).ok_or(format!("{j}: not a jar"))?;
@@ -212,7 +221,7 @@ fn main() {
     let tell = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| if !tinydroid_core::a64::trap::heard(i) { tell(i); std::process::abort() }));
     os::init();
-    #[cfg(all(feature = "trace", unix))]
+    #[cfg(all(feature = "trace", unix, not(target_os = "macos")))]
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -300,9 +309,16 @@ fn main() {
         if !o.window { os::console(); } else { o.cfg.net = !off; if o.adb.is_none() { o.adb = Some(5555); } }
     }
     if noadb { o.adb = None; }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     if jit { tinydroid_core::a64::jit::offer(os::translate); tinydroid_core::dj::offer(os::java_code); }
     let _ = jit;
+    #[cfg(target_os = "macos")]
+    {
+        if o.adb.is_some() || o.serve.is_some() || o.cfg.net || o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() || o.afds.is_some() {
+            eprintln!("The Darwin host only supports offline headless execution.");
+            std::process::exit(2);
+        }
+    }
     #[cfg(windows)]
     if o.window && o.sys.is_empty() && !home.join("image/system").exists() { let me = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or("tinydroid.exe".into()); os::window::say(&[&tr!("The folder \"image\" is missing. It belongs next to {0}.", me), &tr!("Extract the whole ZIP file to a folder first, then start {0} from there.", me)]); std::process::exit(1); }
     if o.sys.is_empty() { o.sys = at("image"); }
@@ -431,6 +447,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         let mut b = boot(&o.sys, &o.dex)?;
         for d in &raw[1..] { b.push((d.clone(), os::map(d)?)); }
         let mut m = Machine::new(host, Box::new(fs), &b, &o.cfg)?;
+        #[cfg(not(target_os = "macos"))]
         if !o.nopack { cold::start(m.vm.heap.base); }
         m.vm.trace = o.trace;
         stress(&mut m, &o.data);
@@ -454,6 +471,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     os::page::space();
     let b = boot(&o.sys, &o.dex)?;
     let mut m = Machine::new(host, Box::new(fs), &b, &o.cfg)?;
+    #[cfg(not(target_os = "macos"))]
     if !o.nopack { cold::start(m.vm.heap.base); }
     m.vm.trace = o.trace;
     stress(&mut m, &o.data);
@@ -617,6 +635,9 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 println!("{:7.3} used: {}", t0.elapsed().as_secs_f64(), v.len());
                 std::fs::write(w[1], v.join("\n") + "\n").map_err(|e| e.to_string())?;
             }
+            #[cfg(target_os = "macos")]
+            "cold" => println!("no packing of cold memory on Darwin"),
+            #[cfg(not(target_os = "macos"))]
             "cold" => match cold::stats() { Some((k, b, h, c)) => println!("{:7.3} pages open {} KiB, locked {} KiB, packed {} KiB into {} ({} held), zero {} KiB; {c:?}, {} ms, loop {} ms, all {} ms", t0.elapsed().as_secs_f64(), k[0] * 4, k[1] * 4, k[2] * 4, b >> 10, h >> 10, k[3] * 4, m.cooled() / 1_000_000, os::alone() / 1_000_000, os::spent() / 1_000_000), None => println!("no packing of cold memory") },
             #[cfg(feature = "trace")]
             "pemilik" => println!("{}", m.vm.keepers(if f(1) > 0. { f(1) as u64 } else { 1024 } << 10, if f(2) > 0. { f(2) as usize } else { 16 })),
@@ -643,16 +664,16 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             "gl" => println!("{:7.3} gl: {}", t0.elapsed().as_secs_f64(), tinydroid_core::fw::gl::holds(&mut m.vm, &|a, n| { let p = cold::packed_bytes(a, n); [cold::open_bytes(a, n), p.0, p.1] })),
             #[cfg(feature = "trace")]
             "say" => println!("== {}", w[1..].join(" ")),
-            #[cfg(feature = "trace")]
+            #[cfg(all(feature = "trace", not(target_os = "macos")))]
             "pacu" => cold::PACE.store(w.get(1).and_then(|n| n.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
-            #[cfg(feature = "trace")]
+            #[cfg(all(feature = "trace", not(target_os = "macos")))]
             "ongkos" => print!("{}", cold::price()),
-            #[cfg(feature = "trace")]
+            #[cfg(all(feature = "trace", not(target_os = "macos")))]
             "jejak" => cold::trail(w.get(1).copied(), m.vm.host.now()),
-            #[cfg(feature = "trace")]
+            #[cfg(all(feature = "trace", not(target_os = "macos")))]
             "salin" => cold::dump(w.get(1).unwrap_or(&"/tmp/salin")),
             // the tables about classes: how much there is of each, and how much of that is in memory
-            #[cfg(feature = "trace")]
+            #[cfg(all(feature = "trace", not(target_os = "macos")))]
             "tabel" => {
                 let mut l: Vec<(&str, [usize; 2])> = vec![];
                 let open = cold::open_pages();
@@ -667,9 +688,9 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 let t = l.iter().fold([0; 2], |t, x| [t[0] + x.1[0], t[1] + x.1[1]]);
                 println!("{:7.3} tabel{}: {:.1} MB, open {:.1} MB; {}\n  {}", t0.elapsed().as_secs_f64(), w.get(1).map_or(String::new(), |n| format!(" {n}")), t[0] as f64 / 1048576., t[1] as f64 / 1048576., l.iter().map(|(n, x)| format!("{n} {}/{}", x[1] >> 10, x[0] >> 10)).collect::<Vec<_>>().join(", "), m.vm.near.report());
             }
-            #[cfg(all(feature = "trace", unix, target_pointer_width = "64"))]
+            #[cfg(all(feature = "trace", unix, not(target_os = "macos"), target_pointer_width = "64"))]
             "lubang" => print!("{}{}", cold::holes(), tinydroid_core::a64::blok::report()),
-            #[cfg(feature = "trace")]
+            #[cfg(all(feature = "trace", not(target_os = "macos")))]
             "isi" => {
                 // what the memory is made of at this moment
                 let k: Vec<u8> = m.vm.heap.regions.iter().map(|r| if r.pinned { 6 } else { r.kind }).collect();
@@ -775,13 +796,13 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 }
             }
             "jit" => println!("{:7.3} {}{}\n{}", t0.elapsed().as_secs_f64(), tinydroid_core::a64::jit::report(), tinydroid_core::hands::report(&m.vm).map_or(String::new(), |s| format!("\n  {s}")), { #[cfg(target_arch = "x86_64")] println!("{}", tinydroid_core::dj::report(&m.vm)); tinydroid_core::a64::proc::tally(&mut m.vm) }),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             "maps" => os::maps(),
             #[cfg(windows)]
             "maps" => println!("{}", os::places()),
-            #[cfg(feature = "lazy")]
+            #[cfg(all(feature = "lazy", not(target_os = "macos")))]
             "lazy" => { let mut v = tinydroid_core::mem::list(); v.sort_by_key(|x| std::cmp::Reverse(x.2)); let m = std::fs::read_to_string("/proc/self/maps").unwrap_or_default(); println!("{:7.3} lazy: {} of {} KiB read", t0.elapsed().as_secs_f64(), tinydroid_core::mem::usage().1 >> 10, tinydroid_core::mem::usage().0 >> 10); for (b, n, f) in v.iter().take(24) { let nm = m.lines().find(|l| l.starts_with(&format!("{b:x}-"))).and_then(|l| l.rsplit('/').next()).unwrap_or("?"); println!("  {:>7} of {:>7} KiB {nm}", f >> 10, n >> 10); } }
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             "smaps" => { let _ = std::fs::write(w[1], std::fs::read_to_string("/proc/self/smaps").unwrap_or_default()); }
             // from here on, as --trace
             #[cfg(feature = "trace")]
@@ -790,16 +811,16 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             "native" => println!("{}", tinydroid_core::a64::hle::holders::report(&mut m.vm, c[6..].trim().parse().unwrap_or(40))),
             #[cfg(feature = "trace")]
             "pcs" => { tinydroid_core::a64::hle::holders::pcs(&mut m.vm, 0); run_for(&mut m, f(1) as u64, false); println!("{}", tinydroid_core::a64::hle::holders::pcs(&mut m.vm, 60)); }
-            #[cfg(all(unix, feature = "trace", target_arch = "x86_64"))]
+            #[cfg(all(unix, not(target_os = "macos"), feature = "trace", target_arch = "x86_64"))]
             "siapa" => { let on = w.get(1) == Some(&"on"); let l = if on { vec![] } else { let mut l: Vec<(String, usize, usize)> = m.vm.places().into_iter().map(|(n, a, b)| (n.into(), a, b)).collect(); l.extend(tinydroid_core::a64::hle::holders::places(&mut m.vm)); l }; prof::siapa(on, &std::env::var("TINYDROID_SIAPA").unwrap_or("/tmp/siapa.txt".into()), &|ip| tinydroid_core::dj::place(&m.vm, ip), &|| l.clone()) }
-            #[cfg(all(feature = "trace", unix))]
+            #[cfg(all(feature = "trace", unix, not(target_os = "macos")))]
             "cpu" => { prof::VM.store(&mut *m.vm, std::sync::atomic::Ordering::Relaxed); prof::cpu(w.get(1) == Some(&"on"), &std::env::var("TINYDROID_CPU").unwrap_or("/tmp/cpu.txt".into()), &|ip| { #[cfg(target_arch = "x86_64")] { tinydroid_core::dj::place(&m.vm, ip) } #[cfg(not(target_arch = "x86_64"))] { let _ = ip; None } }); if w.get(1) != Some(&"on") { prof::java(&|k| m.vm.mpretty(k), f(2).max(40.) as usize); } }
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             "malloc" => {
                 let show = |w: &str| { let i = unsafe { libc::mallinfo2() }; let st = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default(); let mut on = false; let mut r = 0u64; for l in st.lines() { if l.contains('-') && l.contains(" rw") { on = l.ends_with("[heap]"); } if on && l.starts_with("Rss:") { r += l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap(); } } println!("{:7.3} malloc {w}: heap rss {} KiB; brk {} KiB, used {} KiB, free {} KiB; mapped {} KiB in {}", t0.elapsed().as_secs_f64(), r, i.arena >> 10, i.uordblks >> 10, i.fordblks >> 10, i.hblkhd >> 10, i.hblks); };
                 show("now"); if c.contains("trim") { unsafe { libc::malloc_trim(0); } show("trimmed"); }
             }
-            #[cfg(all(feature = "trace", unix))]
+            #[cfg(all(feature = "trace", unix, not(target_os = "macos")))]
             "heap" => { println!("{:7.3} live allocations {} KiB", t0.elapsed().as_secs_f64(), prof::LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 10); if let Ok(p) = std::env::var("TINYDROID_HEAP") { prof::dump(&p); } }
             "poke" => {
                 // poke a.b.Class field value: change a static field of an app, to switch its own logging on

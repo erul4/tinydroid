@@ -49,6 +49,24 @@ The cargo feature `trace` is on by default. It contains what only tests need: `-
 
 Whoever works on the code should check once that this still compiles.
 
+## Intel macOS (headless)
+
+Build the native host on Intel macOS. Use an Android 11 ARM64 image prepared with
+the upstream recipe above on Linux, including the Tinydroid DEX from
+`tools/dev/java.sh`. The APK does not need to match the host CPU.
+
+    cargo build --locked --profile quick -p tinydroid --target x86_64-apple-darwin
+    tests/darwin-headless.sh target/x86_64-apple-darwin/quick/tinydroid \
+        /path/to/image /path/to/hello.apk target/darwin-smoke
+
+Use the debuggable, DEX-only fixture from `tests/hello` (built with
+`tests/apk.sh`). The smoke test checks that MainActivity was drawn, the screenshot
+has visible color variation, and neither DEX nor ARM64 was translated. It keeps
+its data, screenshot and log together under the chosen output directory.
+
+This backend is offline. ADB, browser serving, native windows, and host fault
+handling are not enabled. Use trusted APKs during this stage.
+
 ## Windows
 
     rustup target add x86_64-pc-windows-gnu

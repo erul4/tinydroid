@@ -34,9 +34,9 @@ static AT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 static LAND: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 pub fn address() -> u64 { AT[mine()].load(Relaxed) }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 const FELL: u64 = 0x6661_6c6c_656e_2121;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 extern "sysv64" { fn tinydroid_guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_guard1(f: extern "C" fn(u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_land(); }
 // Windows asks the frames on a stack one after the other, the innermost first. Whoever runs inside of a guard, the driver of a graphics card, say, has had his chance
 // to help himself when it comes to this one (`tinydroid_fell` in the host's win/code.rs). For that it has to know what lies on the stack here.
@@ -52,7 +52,7 @@ core::arch::global_asm!(
     "pop rcx", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp", "ret",
     ".seh_endproc",
 );
-#[cfg(all(target_arch = "x86_64", not(windows)))]
+#[cfg(all(target_arch = "x86_64", not(windows), not(target_os = "macos")))]
 core::arch::global_asm!(
     ".globl tinydroid_guard", "tinydroid_guard:",
     "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15", "push rcx",
@@ -61,7 +61,7 @@ core::arch::global_asm!(
     "pop rcx", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp", "ret",
 );
 // The same for a function of the system's own kind with one argument: where the kinds differ, nobody has to save ten registers for numbers once more
-#[cfg(all(target_arch = "x86_64", not(windows)))]
+#[cfg(all(target_arch = "x86_64", not(windows), not(target_os = "macos")))]
 core::arch::global_asm!(".globl tinydroid_guard1", "tinydroid_guard1:", "jmp tinydroid_guard");
 #[cfg(all(target_arch = "x86_64", windows))]
 core::arch::global_asm!(
@@ -75,7 +75,7 @@ core::arch::global_asm!(
     ".seh_endproc",
 );
 /// f(a, b), or None if that touched memory that is not there: then `address` says which.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 pub fn guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64) -> Option<u64> {
     let land = &LAND[mine()];
     let old = land.load(Relaxed);
@@ -124,7 +124,7 @@ fn held<T>(_k: usize, f: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// Any function in a guard. What it owns when it falls is lost.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {
     #[repr(C)]
     struct D<F, T>(Option<F>, Option<T>, usize);
@@ -143,7 +143,7 @@ pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {
     d.1
 }
 /// The same for a method that Java calls, thousands of times for each picture. None: it fell.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 #[inline(always)]
 pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> {
     struct D(NativeFn, *mut Vm, A, usize, u64, Option<Trap>);
@@ -162,8 +162,16 @@ pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> { Some(f(vm, a)) }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> { Some(f()) }
 
+// No host fault handler is installed on Darwin. Only Rust panics can be caught.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64) -> Option<u64> { Some(f(a, b)) }
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> { held(mine(), || f(vm, a)) }
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> { held(mine(), f) }
+
 /// Nobody could help with a fault at `a`. True if the registers now lead to where somebody waits for it.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 pub fn fault(r: &mut Regs, a: u64) -> bool {
     let me = mine();
     if super::jit::fault(r) { AT[me].store(a, Relaxed); return true; }

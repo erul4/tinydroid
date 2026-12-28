@@ -1,0 +1,110 @@
+//! Interpreter-only host for Intel macOS.
+#[path = "../unix/fs.rs"]
+pub mod fs;
+#[path = "../unix/sock.rs"]
+pub mod sock;
+pub mod one;
+pub mod page;
+use std::os::fd::AsRawFd;
+
+pub fn init() {}
+pub fn random(b: &mut [u8]) { use std::io::Read; std::fs::File::open("/dev/urandom").unwrap().read_exact(b).unwrap(); }
+pub fn seal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }
+pub fn unseal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }
+pub fn private(p: &str, b: &[u8]) -> std::io::Result<()> { use std::io::Write; use std::os::unix::fs::OpenOptionsExt; let _ = std::fs::remove_file(p); std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)?.write_all(b) }
+pub fn forget(_: &[u8]) {}
+pub fn exact(_: usize, _: usize) {}
+pub fn parts() -> String { String::new() }
+pub fn resident() -> (u64, u64) {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let n = std::mem::size_of_val(&info) as i32;
+    let got = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), n) };
+    (if got == n { info.pti_resident_size >> 10 } else { 0 }, 0)
+}
+pub fn shown() -> (u64, u64) { resident() }
+pub fn most() -> u64 { unsafe { let mut u: libc::rusage = std::mem::zeroed(); if libc::getrusage(libc::RUSAGE_SELF, &mut u) == 0 { u.ru_maxrss.max(0) as u64 >> 10 } else { 0 } } }
+pub fn usage() -> (u64, u64, u64, u64) { (resident().0, 0, 0, 0) }
+pub fn written() -> u64 { 0 }
+pub fn zone() -> String {
+    let local = std::fs::read_link("/etc/localtime").ok().and_then(|p| Some(p.to_str()?.split_once("zoneinfo/")?.1.to_owned()));
+    let offset = unsafe { let t = libc::time(std::ptr::null_mut()); let mut m: libc::tm = std::mem::zeroed(); libc::localtime_r(&t, &mut m); m.tm_gmtoff / 60 };
+    [std::env::var("TZ").ok(), local, Some(format!("{offset:+}"))].into_iter().flatten().collect::<Vec<_>>().join("\n")
+}
+pub fn languages() -> String {
+    let of = |v: &[&str]| v.iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default().split('.').next().unwrap().replace('_', "-");
+    tinydroid_core::machine::languages(&[of(&["LC_ALL", "LC_MESSAGES", "LANG"])], &of(&["LC_ALL", "LC_TIME", "LANG"]))
+}
+pub fn hours() -> Option<bool> { None }
+fn clock(id: libc::clockid_t) -> u64 { unsafe { let mut t: libc::timespec = std::mem::zeroed(); libc::clock_gettime(id, &mut t); t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64 } }
+pub fn spent() -> u64 { clock(libc::CLOCK_PROCESS_CPUTIME_ID) }
+pub fn alone() -> u64 { clock(libc::CLOCK_THREAD_CPUTIME_ID) }
+pub fn cpu() -> f64 { spent() as f64 / 1e9 }
+pub fn map(p: &str) -> Result<&'static [u8], String> {
+    let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
+    let n = f.metadata().map_err(|e| format!("{p}: {e}"))?.len() as usize;
+    if n == 0 { return Ok(&[]); }
+    unsafe {
+        let a = libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0);
+        if a == libc::MAP_FAILED { return Err(format!("{p}: {}", std::io::Error::last_os_error())); }
+        Ok(std::slice::from_raw_parts(a.cast(), n))
+    }
+}
+pub fn again(args: &[String]) -> ! {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().expect("current executable");
+    let e = std::process::Command::new(exe).args(args).env("TINYDROID_DARWIN_CLAIM", format!("{}:{}", std::process::id(), one::keep())).exec();
+    panic!("exec: {e}")
+}
+pub fn game(_: bool) {}
+pub fn crowd() {}
+pub fn inherit(s: sock::Sock) { unsafe { libc::fcntl(s, libc::F_SETFD, 0); } }
+
+/// The guest expects Linux errno values, not the host's BSD numbering.
+pub fn errno(e: i32) -> i32 {
+    match e {
+        1..=10 | 12..=34 => e,
+        libc::EAGAIN => 11, libc::EDEADLK => 35, libc::ENAMETOOLONG => 36,
+        libc::ENOLCK => 37, libc::ENOSYS => 38, libc::ENOTEMPTY => 39, libc::ELOOP => 40,
+        libc::ENOTSOCK => 88, libc::EDESTADDRREQ => 89, libc::EMSGSIZE => 90, libc::EPROTOTYPE => 91,
+        libc::ENOPROTOOPT => 92, libc::EPROTONOSUPPORT => 93, libc::ESOCKTNOSUPPORT => 94,
+        libc::ENOTSUP | libc::EOPNOTSUPP => 95, libc::EAFNOSUPPORT => 97, libc::EADDRINUSE => 98,
+        libc::EADDRNOTAVAIL => 99, libc::ENETDOWN => 100, libc::ENETUNREACH => 101, libc::ENETRESET => 102,
+        libc::ECONNABORTED => 103, libc::ECONNRESET => 104, libc::ENOBUFS => 105, libc::EISCONN => 106,
+        libc::ENOTCONN => 107, libc::ESHUTDOWN => 108, libc::ETIMEDOUT => 110, libc::ECONNREFUSED => 111,
+        libc::EHOSTUNREACH => 113, libc::EALREADY => 114, libc::EINPROGRESS => 115, _ => 5,
+    }
+}
+pub mod gl {
+    pub fn open(_: bool) -> Result<Box<dyn tinydroid_core::gl::host::Driver>, String> { Err("GPU rendering is not available on Darwin".into()) }
+}
+pub mod link {
+    pub fn claim(_: &[String], _: &[String]) -> Vec<String> { vec![] }
+    pub fn release(_: &[String]) {}
+    pub fn listen(_: &str) {}
+    pub fn come() -> Option<String> { None }
+    pub fn send(_: &str, _: &str) -> bool { false }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fs::HostFs;
+    use tinydroid_core::vfs::{Fs, EEXIST, O_CREAT, O_EXCL};
+
+    #[test]
+    fn guest_open_flags_and_mappings() {
+        let d = std::env::temp_dir().join(format!("tinydroid-darwin-fs-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let data = d.to_str().unwrap();
+        let mut fs = HostFs::new(data, data);
+        let name = "/data/local/tmp/check";
+        let h = fs.open(name, 2 | O_CREAT | O_EXCL, 0o600).unwrap();
+        assert_eq!(fs.open(name, 2 | O_CREAT | O_EXCL, 0o600), Err(EEXIST));
+        assert_eq!(fs.write(h, 0, b"darwin"), Ok(6));
+        let p = fs.map(h, 1, 5, false, false).unwrap();
+        assert_eq!(unsafe { std::slice::from_raw_parts(p, 5) }, b"arwin");
+        fs.unmap(p, 5);
+        fs.close(h);
+        assert_eq!(fs.list("/data/local/tmp").unwrap(), ["check"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}

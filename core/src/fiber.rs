@@ -12,10 +12,11 @@ mod way {
     use super::*;
     // (saves where this stack is, goes on with the other one; what a function has to keep is on the stack that is left)
     std::arch::global_asm!(
-        ".globl tinydroid_swap", "tinydroid_swap:",
+        ".globl {swap}", "{swap}:",
         "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15", "sub rsp, 8", "stmxcsr [rsp]", "fnstcw [rsp + 4]",
         "mov [rdi], rsp", "mov rsp, rsi",
-        "ldmxcsr [rsp]", "fldcw [rsp + 4]", "add rsp, 8", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp", "ret");
+        "ldmxcsr [rsp]", "fldcw [rsp + 4]", "add rsp, 8", "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp", "ret",
+        swap = sym tinydroid_swap);
     extern "C" {
         fn tinydroid_swap(from: *mut usize, to: usize);
         fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
