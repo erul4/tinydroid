@@ -128,6 +128,17 @@ The expected text is read from the debug app's view tree only after it calls
 its ARM64 JNI method. The smoke test also checks that both JITs stay off and
 that the saved PNG is not blank.
 
+### Fault recovery probe on Intel macOS
+
+    mkdir -p target
+    clang -arch x86_64 -O2 -Wall -Wextra -Werror tests/darwin-fault.c -o target/darwin-fault-probe
+    target/darwin-fault-probe
+
+This standalone process verifies repeated recovery from reads and writes to a
+guard page, checking both the fault address and the instruction pointer before
+redirecting execution. It does not install a handler in Tinydroid or validate
+recovery inside JIT-generated code.
+
 ## Adding a test
 
 What an app can call belongs into `tests/suite`. A test is a name and a few lines, in the class whose subject fits best:
