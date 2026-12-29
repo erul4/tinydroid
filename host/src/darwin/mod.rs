@@ -4,6 +4,9 @@ pub mod fs;
 #[path = "../unix/sock.rs"]
 pub mod sock;
 pub mod one;
+#[cfg(target_arch = "x86_64")]
+#[path = "../unix/browser.rs"]
+pub mod browser;
 pub mod page;
 mod fault;
 mod code;

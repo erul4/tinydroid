@@ -37,7 +37,6 @@ mod os;
 mod os;
 mod roam;
 mod serve;
-#[cfg_attr(target_os = "macos", path = "darwin/web.rs")]
 mod web;
 mod card;
 mod vault;

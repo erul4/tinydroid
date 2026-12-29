@@ -57,6 +57,7 @@ The script records the OS version, runtime and APK hashes, first frame and
 screenshot. Use the same command on the destination Intel Mac and retain
 its output. For the local browser display run tinydroid with --serve 8080 and
 open http://127.0.0.1:8080/. Add --net to let guest apps use the host network.
+Android WebViews need Chrome or Chromium on the Mac; set TINYDROID_BROWSER to its executable path if it is not found automatically.
 If this archive includes the AppKit launcher:
 
   ./tinydroid-window ./tinydroid 8080 /path/to/hello.apk --sys /path/to/image --data ./window-data
