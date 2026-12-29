@@ -93,9 +93,30 @@ impl Cpu {
     fn home(&self, a: u64) -> u64 { if self.plain(a) { a } else { a & 0x00ff_ffff_ffff_ffff } }
     // memory that is not there faults here (trap.rs): nothing may have changed yet, and nothing may be left out because nobody needs the result
     #[cfg(target_arch = "x86_64")]
-    #[inline(always)] pub fn ld<T: Copy + Default>(&mut self, a: u64) -> T { let mut a = a; if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return T::default(); } } let v = unsafe { (a as usize as *const T).read_volatile() }; std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst); v }
+    #[inline(always)] pub fn ld<T: Copy + Default>(&mut self, a: u64) -> T {
+        #[cfg(target_os = "macos")]
+        if self.stop.is_some() { return T::default(); }
+        let mut a = a; if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return T::default(); } } #[cfg(target_os = "macos")]
+        if let Some(access) = super::trap::DATA.get() {
+            let mut value = std::mem::MaybeUninit::<T>::uninit();
+            let fault = unsafe { access(a, value.as_mut_ptr().cast(), std::mem::size_of::<T>(), false) };
+            if fault == 0 { return unsafe { value.assume_init() }; }
+            self.stop = Some(Stop::Fault(fault));
+            return T::default();
+        }
+        let v = unsafe { (a as usize as *const T).read_volatile() }; std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst); v }
     #[cfg(target_arch = "x86_64")]
-    #[inline(always)] pub fn st<T: Copy>(&mut self, a: u64, v: T) { let mut a = a; if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return; } } unsafe { (a as usize as *mut T).write_volatile(v) } std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst); }
+    #[inline(always)] pub fn st<T: Copy>(&mut self, a: u64, v: T) {
+        #[cfg(target_os = "macos")]
+        if self.stop.is_some() { return; }
+        let mut a = a; if a.wrapping_sub(LOW) >= top() - LOW { a = self.far(a); if a == 0 { return; } } #[cfg(target_os = "macos")]
+        if let Some(access) = super::trap::DATA.get() {
+            let mut value = v;
+            let fault = unsafe { access(a, (&mut value as *mut T).cast(), std::mem::size_of::<T>(), true) };
+            if fault != 0 { self.stop = Some(Stop::Fault(fault)); }
+            return;
+        }
+        unsafe { (a as usize as *mut T).write_volatile(v) } std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst); }
     #[cfg(not(target_arch = "x86_64"))]
     #[inline(always)] pub fn ld<T: Copy + Default>(&mut self, a: u64) -> T { if self.bad(a) { return T::default(); } unsafe { (a as usize as *const T).read_unaligned() } }
     #[cfg(not(target_arch = "x86_64"))]
@@ -149,10 +170,15 @@ impl Cpu {
         };
         #[cfg(not(target_arch = "x86_64"))]
         let used = self.steps(n, how);
-        match self.stop.take() { None => (Stop::Budget, used), Some(s) => { if matches!(s, Stop::Undef(_) | Stop::Fault(_) | Stop::Brk(_)) { self.pc -= 4; } (s, used) } }
+        match self.stop.take() { None => (Stop::Budget, used), Some(s) => { if matches!(s, Stop::Undef(_) | Stop::Fault(_) | Stop::Brk(_)) {
+            #[cfg(target_os = "macos")]
+            { self.pc = self.pc.wrapping_sub(4); }
+            #[cfg(not(target_os = "macos"))]
+            { self.pc -= 4; }
+        } (s, used) } }
     }
     /// Can there be an instruction? Whoever jumps to nowhere gets a fault for the address he jumped to.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     #[inline(never)]
     fn page(&mut self, pc: u64) -> bool {
         if pc & 3 != 0 || self.bad(pc) { self.stop = Some(Stop::Fault(pc)); self.pc = pc + 4; return false; }
@@ -163,16 +189,32 @@ impl Cpu {
     fn steps(&mut self, n: u32, how: u32) -> u32 {
         let t = table();
         let mut left = n;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
         let mut page = 1;
         while left != 0 {
             left -= 1;
             let pc = self.pc;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
             if pc >> 12 != page || pc & 3 != 0 { if !self.page(pc) { break; } page = pc >> 12; }
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            let i = match super::trap::word(pc) {
+                Some(i) => i,
+                None => { self.stop = Some(Stop::Fault(pc)); self.pc = pc.wrapping_add(4); break; }
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
             let i = unsafe { *(pc as usize as *const u32) };
+            // Load/store handlers can update registers after a guarded access fails.
+            // Restore the pre-instruction state on a data abort, not on normal returns.
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            let saved = (i & 0x0a00_0000 == 0x0800_0000).then(|| self.clone());
             self.pc = pc + 4;
             t[(i >> 21) as usize](self, i);
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            if let (Some(mut saved), Some(Stop::Fault(a))) = (saved, self.stop) {
+                saved.pc = pc + 4;
+                saved.stop = Some(Stop::Fault(a));
+                *self = saved;
+            }
             if self.stop.is_some() { break; }
             if how != 0 && i >> 26 & 7 == 5 && i >> 22 != 0x354 {
                 #[cfg(target_arch = "x86_64")]
@@ -558,6 +600,37 @@ fn swap_two(a: u64, sz: u32, old: [u64; 2], new: [u64; 2]) -> [u64; 2] {
     let p = a as usize as *mut [u64; 2];
     unsafe { let v = p.read_volatile(); if v == old { p.write_volatile(new); } v }
 }
+impl Cpu {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    fn guarded_cas(&mut self, a: u64, width: usize, old: [u64; 2], new: [u64; 2]) -> Option<[u64; 2]> {
+        let cas = super::trap::CAS.get()?;
+        if a & (width as u64 - 1) != 0 {
+            self.stop = Some(Stop::Fault(a));
+            return Some(old);
+        }
+        let mut buf = [old[0], old[1], new[0], new[1]];
+        let fault = unsafe { cas(a, &mut buf, width) };
+        if fault != 0 { self.stop = Some(Stop::Fault(fault)); return Some(old); }
+        Some([buf[0], buf[1]])
+    }
+    fn swap_if(&mut self, a: u64, sz: u32, old: u64, new: u64) -> u64 {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        if let Some(v) = self.guarded_cas(a, 1 << sz, [old, 0], [new, 0]) { return v[0]; }
+        swap_if(a, sz, old, new)
+    }
+    fn swap_two(&mut self, a: u64, sz: u32, old: [u64; 2], new: [u64; 2]) -> [u64; 2] {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        {
+            if sz == 2 {
+                let pack = |v: [u64; 2]| v[0] as u32 as u64 | (v[1] << 32);
+                let v = self.swap_if(a, 3, pack(old), pack(new));
+                return [v as u32 as u64, v >> 32];
+            }
+            if let Some(v) = self.guarded_cas(a, 16, old, new) { return v; }
+        }
+        swap_two(a, sz, old, new)
+    }
+}
 fn atomic(c: &mut Cpu, i: u32) {
     let sz = i >> 30;
     let a = c.rsp(rn(i));
@@ -573,7 +646,8 @@ fn atomic(c: &mut Cpu, i: u32) {
     loop {
         let (so, ss) = (sext(old, b) as i64, sext(s, b) as i64);
         let r = if i >> 15 & 1 != 0 { s } else { match op { 0 => old.wrapping_add(s), 1 => old & !s, 2 => old ^ s, 3 => old | s, 4 => so.max(ss) as u64, 5 => so.min(ss) as u64, 6 => old.max(s & m), _ => old.min(s & m) } };
-        let was = swap_if(a, sz, old, r);
+        let was = c.swap_if(a, sz, old, r);
+        if c.stop.is_some() { return; }
         if was == old { break; }
         old = was;
     }
@@ -592,7 +666,7 @@ fn exclusive(c: &mut Cpu, i: u32) {
         let mut old = ldsz(c, a, sz);
         if c.stop.is_some() { return; }
         let want = c.x[s] & part(sz);
-        if old == want { old = swap_if(c.home(a), sz, want, c.x[t]); }
+        if old == want { old = c.swap_if(c.home(a), sz, want, c.x[t]); }
         return c.w(s, old);
     }
     if o1 {
@@ -606,10 +680,10 @@ fn exclusive(c: &mut Cpu, i: u32) {
         let h = c.home(a);
         let p = part(z);
         if sz >= 2 && l { c.excl = a; c.seen = v; c.w(t, v[0]); c.w(t2, v[1]); }
-        else if sz >= 2 { let (old, new) = (if alone() { v } else { c.seen.map(|x| x & p) }, [c.x[t] & p, c.x[t2] & p]); let ok = v == old && swap_two(h, z, old, new) == old; c.excl = 0; c.w(s, !ok as u64); }
+        else if sz >= 2 { let (old, new) = (if alone() { v } else { c.seen.map(|x| x & p) }, [c.x[t] & p, c.x[t2] & p]); let ok = v == old && c.swap_two(h, z, old, new) == old; c.excl = 0; c.w(s, !ok as u64); }
         else {
             let want = [c.x[s] & p, c.x[s + 1] & p];
-            let v = if v == want { swap_two(h, z, want, [c.x[t] & p, c.x[t + 1] & p]) } else { v };
+            let v = if v == want { c.swap_two(h, z, want, [c.x[t] & p, c.x[t + 1] & p]) } else { v };
             c.w(s, v[0]);
             c.w(s + 1, v[1]);
         }
@@ -619,7 +693,7 @@ fn exclusive(c: &mut Cpu, i: u32) {
     else if c.excl == a {
         let v = ldsz(c, a, sz);
         if c.stop.is_some() { return; }
-        let ok = (alone() || v == c.seen[0] & part(sz)) && swap_if(c.home(a), sz, v, c.x[t]) == v;
+        let ok = (alone() || v == c.seen[0] & part(sz)) && c.swap_if(c.home(a), sz, v, c.x[t]) == v;
         c.excl = 0;
         c.w(s, !ok as u64);
     } else { c.w(s, 1); }

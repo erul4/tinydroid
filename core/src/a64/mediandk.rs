@@ -53,7 +53,7 @@ pub fn functions(r: &mut dyn Table) { for (n, _) in FNS { r.f(n, go); } }
 pub fn register(n: &mut Nats) {
     n.class("Ltinydroid/Ndk;");
     // what a Surface of Java holds, for the window of native code
-    n.n("surface", |_, a| Ok(crate::handle(super::ndk::window_surface(a.j(0) as u64))));
+    n.n("surface", |_, a| Ok(super::ndk::window_surface(a.j(0) as u64).map_or(0, crate::handle)));
     // for AImageReader: the window of its Surface, the end of that, somebody's function, and what native code calls a HardwareBuffer
     n.n("windowOf", |vm, a| Ok(super::ndk::window_for(vm, a.r(0))));
     n.n("leave", |_, a| { super::ndk::window_release(a.j(0) as u64); Ok(0) });

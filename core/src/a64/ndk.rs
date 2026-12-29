@@ -1,15 +1,122 @@
 //! liblog, libandroid and libjnigraphics.
 use super::hle::*;
 use super::proc::*;
+use crate::fw::assets::Asset;
 use crate::fw::graphics::bmp;
 use crate::ghost;
 use crate::gfx::paint::*;
 use crate::h264::Frame;
 use crate::vm::*;
 use std::rc::Rc;
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+static ASSET_HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+type AssetDir = (Vec<std::ffi::CString>, usize);
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+static ASSET_DIR_HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+fn dir_handle(d: AssetDir) -> u64 {
+    let h = Box::into_raw(Box::new(d)) as usize as u64;
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    ASSET_DIR_HANDLES.get_or_init(Default::default).lock().unwrap().insert(h as usize);
+    h
+}
+#[doc(hidden)]
+pub fn asset_dir_handle_valid(h: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { h != 0 && ASSET_DIR_HANDLES.get_or_init(Default::default).lock().unwrap().contains(&(h as usize)) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { h != 0 }
+}
+fn folder(h: u64) -> Result<&'static mut AssetDir, Trap> {
+    if !asset_dir_handle_valid(h) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native asset directory handle".into())); }
+    Ok(unsafe { &mut *(h as usize as *mut AssetDir) })
+}
+fn close_dir(h: u64) -> Result<(), Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if !ASSET_DIR_HANDLES.get_or_init(Default::default).lock().unwrap().remove(&(h as usize)) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native asset directory handle".into())); }
+    if h != 0 { unsafe { drop(Box::from_raw(h as usize as *mut AssetDir)); } }
+    Ok(())
+}
+fn asset_handle(a: Asset) -> u64 {
+    let h = crate::handle(a);
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    ASSET_HANDLES.get_or_init(Default::default).lock().unwrap().insert(h as usize);
+    h
+}
+#[doc(hidden)]
+pub fn asset_handle_valid(h: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { h != 0 && ASSET_HANDLES.get_or_init(Default::default).lock().unwrap().contains(&(h as usize)) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { h != 0 }
+}
+fn aset(h: u64) -> Result<&'static mut Asset, Trap> {
+    if !asset_handle_valid(h) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native asset handle".into())); }
+    Ok(unsafe { &mut *(h as usize as *mut Asset) })
+}
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn read_asset_bytes(h: u64) -> Result<Vec<u8>, Trap> {
+    let a = aset(h)?;
+    a.pos = 0;
+    if a.size > 64 * 1024 * 1024 { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Native asset exceeds decoder limit".into())); }
+    let mut v = vec![0; a.size as usize];
+    a.read(&mut v);
+    Ok(v)
+}
+fn close_asset(h: u64) -> Result<(), Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if !ASSET_HANDLES.get_or_init(Default::default).lock().unwrap().remove(&(h as usize)) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native asset handle".into())); }
+    if h != 0 { unsafe { drop(Box::from_raw(h as usize as *mut Asset)); } }
+    Ok(())
+}
 
-fn w32(p: u64, v: u32) { if p != 0 { unsafe { (p as usize as *mut u32).write_unaligned(v) } } }
-fn w64(p: u64, v: u64) { if p != 0 { unsafe { (p as usize as *mut u64).write_unaligned(v) } } }
+fn native_string(p: u64) -> Result<String, Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::read_native_string(p).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native string pointer".into())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Ok(unsafe { cstr(p) }) }
+}
+
+fn w32(p: u64, v: u32) -> bool {
+    if p == 0 { return true; }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::write_native_buffer(p, &v.to_le_bytes()) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { (p as usize as *mut u32).write_unaligned(v) }; true }
+}
+fn w64(p: u64, v: u64) -> bool {
+    if p == 0 { return true; }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::write_native_buffer(p, &v.to_le_bytes()) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { (p as usize as *mut u64).write_unaligned(v) }; true }
+}
+#[doc(hidden)]
+pub fn write_native_u32_at(p: u64, offset: u64, v: u32) -> bool {
+    if p == 0 { return true; }
+    p.checked_add(offset).is_some_and(|p| w32(p, v))
+}
+#[doc(hidden)]
+pub fn write_native_u64_at(p: u64, offset: u64, v: u64) -> bool {
+    if p == 0 { return true; }
+    p.checked_add(offset).is_some_and(|p| w64(p, v))
+}
+#[doc(hidden)]
+pub fn write_native_words(p: u64, words: &[u64]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { let mut b = Vec::with_capacity(words.len() * 8); for v in words { b.extend_from_slice(&v.to_le_bytes()); } super::jni::write_native_buffer(p, &b) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), p as usize as *mut u64, words.len()); }; true }
+}
+#[doc(hidden)]
+pub fn read_native_words(p: u64, count: usize) -> Option<Vec<u64>> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        let b = super::jni::read_native_buffer(p, count.checked_mul(8)?)?;
+        Some(b.chunks_exact(8).map(|v| u64::from_le_bytes(v.try_into().unwrap())).collect())
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Some(unsafe { std::slice::from_raw_parts(p as usize as *const u64, count) }.to_vec()) }
+}
 /// A native window is a surface plus the size its producer asked for.
 /// `ghost`: a block for what is drawn; 0 when the producer turned out to write into it itself.
 /// `yuv`: pictures of brightness and colour that it fills in turn, `now`: the one that it fills at the moment, `fine`: what it
@@ -23,7 +130,25 @@ const RGB10: i32 = 0x2b;
 const YV12: i32 = 0x3231_5659;
 const NV21: i32 = 0x11;
 const P010: i32 = 0x36;
-fn win(h: u64) -> &'static mut Win { unsafe { &mut *(h as usize as *mut Win) } }
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+static WINDOW_HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+fn window_handle(w: Win) -> u64 {
+    let h = crate::handle(w);
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    WINDOW_HANDLES.get_or_init(Default::default).lock().unwrap().insert(h as usize);
+    h
+}
+#[doc(hidden)]
+pub fn window_handle_valid(h: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { h != 0 && WINDOW_HANDLES.get_or_init(Default::default).lock().unwrap().contains(&(h as usize)) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { h != 0 }
+}
+fn win_checked(h: u64) -> Result<&'static mut Win, Trap> {
+    if !window_handle_valid(h) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native window handle".into())); }
+    Ok(unsafe { &mut *(h as usize as *mut Win) })
+}
 pub fn window_of(vm: &mut Vm, c: &Ctx, surface: u64) -> u64 {
     let o = super::jni::deref(vm, c, surface);
     window_for(vm, o)
@@ -35,7 +160,7 @@ pub fn window_for(vm: &mut Vm, o: crate::heap::Ref) -> u64 {
     window_on(unsafe { &*(h as usize as *const crate::fw::view::SurfRc) }.clone())
 }
 pub fn window_on(s: crate::fw::view::SurfRc) -> u64 {
-    crate::handle(Win { s, w: 0, h: 0, fmt: 1, refs: 1, lock: None, ghost: 0, own: false, locked: false, yuv: vec![], now: None, fine: vec![], means: None, sent: 0 })
+    window_handle(Win { s, w: 0, h: 0, fmt: 1, refs: 1, lock: None, ghost: 0, own: false, locked: false, yuv: vec![], now: None, fine: vec![], means: None, sent: 0 })
 }
 /// What came in a format with four bytes for a pixel becomes our own.
 fn finish(b: &Bmp, fmt: i32) {
@@ -47,22 +172,23 @@ fn finish(b: &Bmp, fmt: i32) {
     for p in b.px.borrow_mut().chunks_exact_mut(4) { let v = f(u32::from_le_bytes([p[0], p[1], p[2], p[3]])); p.copy_from_slice(&v.to_le_bytes()); }
 }
 /// Show pixels produced by native code in a window.
-pub fn window_post(vm: &mut Vm, h: u64, b: Bmp) { let s = win(h).s.clone(); crate::fw::view::queue(vm, &s, Rc::new(b)); }
+pub fn window_post(vm: &mut Vm, h: u64, b: Bmp) { if let Ok(w) = win_checked(h) { let s = w.s.clone(); crate::fw::view::queue(vm, &s, Rc::new(b)); } }
 pub fn window_release(h: u64) {
-    let w = win(h);
+    let Ok(w) = win_checked(h) else { return; };
     w.refs -= 1;
     if w.refs > 0 { return; }
     if w.ghost != 0 { ghost::give(w.ghost); }
-    // the player is gone, unless it is one that asks for its window anew for each picture
     if w.sent > 1 && (w.ghost != 0 || !w.yuv.is_empty()) { crate::fw::view::rest(&w.s); }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    WINDOW_HANDLES.get_or_init(Default::default).lock().unwrap().remove(&(h as usize));
     unsafe { drop(Box::from_raw(w)) }
 }
-pub fn window_surface(h: u64) -> crate::fw::view::SurfRc { win(h).s.clone() }
+pub fn window_surface(h: u64) -> Option<crate::fw::view::SurfRc> { win_checked(h).ok().map(|w| w.s.clone()) }
 /// A window that somebody still needs when the app has given it back, as an EGL surface does
 pub struct Held(u64);
-impl Held { pub fn new(h: u64) -> Held { if h != 0 { win(h).refs += 1; } Held(h) } pub fn get(&self) -> u64 { self.0 } }
+impl Held { pub fn new(h: u64) -> Held { if let Ok(w) = win_checked(h) { w.refs += 1; } else { return Held(0); } Held(h) } pub fn get(&self) -> u64 { self.0 } }
 impl Drop for Held { fn drop(&mut self) { if self.0 != 0 { window_release(self.0); } } }
-pub fn window_size(h: u64) -> (i32, i32) { let w = win(h); let s = w.s.borrow(); (if w.w > 0 { w.w } else { s.w }, if w.h > 0 { w.h } else { s.h }) }
+pub fn window_size(h: u64) -> (i32, i32) { let Ok(w) = win_checked(h) else { return (0, 0); }; let s = w.s.borrow(); (if w.w > 0 { w.w } else { s.w }, if w.h > 0 { w.h } else { s.h }) }
 
 /// The looper of a thread that has no Java, or that lets native code do the waiting.
 fn poll(vm: &mut Vm, c: &mut Ctx, all: bool) -> NRes {
@@ -76,16 +202,17 @@ fn poll(vm: &mut Vm, c: &mut Ctx, all: bool) -> NRes {
     if let Some(w) = vm.ext.fw.loopers[l].fds.iter().find(|f| vm.ext.files.readable(f.fd)).copied() {
         if w.call != 0 {
             // go on in the callback, which returns to the function after this one
-            c.cpu.sp -= 32;
-            unsafe { let p = c.cpu.sp as usize as *mut u64; *p = w.fd as u32 as u64; *p.add(1) = all as u64; *p.add(2) = c.cpu.x[30]; }
+            let Some(sp) = c.cpu.sp.checked_sub(32) else { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native looper callback stack".into())); };
+            if !write_native_words(sp, &[w.fd as u32 as u64, all as u64, c.cpu.x[30]]) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native looper callback stack".into())); }
+            c.cpu.sp = sp;
             c.cpu.x[1] = 1;
             c.cpu.x[2] = w.data;
             c.cpu.x[30] = w.call;
             c.tail = vm.proc().stubs + super::hle::id("<looper callback>").unwrap() as u64 * 8;
             return Ok(w.fd as u32 as u64);
         }
-        for (r, v) in [(1, w.fd), (2, 1)] { let p = c.cpu.x[r]; if p != 0 { unsafe { *(p as usize as *mut i32) = v; } } }
-        if c.cpu.x[3] != 0 { unsafe { *(c.cpu.x[3] as usize as *mut u64) = w.data; } }
+        for (r, v) in [(1, w.fd), (2, 1)] { if !w32(c.cpu.x[r], v as u32) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native looper output pointer".into())); } }
+        if !w64(c.cpu.x[3], w.data) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native looper output pointer".into())); }
         return answer(w.ident);
     }
     if std::mem::take(&mut vm.ext.fw.loopers[l].woken) { return answer(-1); }
@@ -97,33 +224,42 @@ fn poll(vm: &mut Vm, c: &mut Ctx, all: bool) -> NRes {
 }
 pub fn functions(r: &mut dyn Table) {
     macro_rules! x { ($c:ident, $i:expr) => { $c.cpu.x[$i] } }
-    r.f("__android_log_write", |vm, c| { let (t, m) = unsafe { (cstr(x!(c, 1)), cstr(x!(c, 2))) }; vm.log(x!(c, 0) as i32, &t, &m); Ok(1) });
-    r.f("__android_log_buf_write", |vm, c| { let (t, m) = unsafe { (cstr(x!(c, 2)), cstr(x!(c, 3))) }; vm.log(x!(c, 1) as i32, &t, &m); Ok(1) });
-    r.f("__android_log_print", |vm, c| { let (t, f) = unsafe { (cstr(x!(c, 1)), cstr(x!(c, 2))) }; let m = printf(&f, &mut Va::regs(c, 3)); vm.log(x!(c, 0) as i32, &t, &m); Ok(1) });
-    r.f("__android_log_vprint", |vm, c| { let (t, f) = unsafe { (cstr(x!(c, 1)), cstr(x!(c, 2))) }; let m = printf(&f, &mut Va::list(x!(c, 3))); vm.log(x!(c, 0) as i32, &t, &m); Ok(1) });
-    r.f("__android_log_buf_print", |vm, c| { let (t, f) = unsafe { (cstr(x!(c, 2)), cstr(x!(c, 3))) }; let m = printf(&f, &mut Va::regs(c, 4)); vm.log(x!(c, 1) as i32, &t, &m); Ok(1) });
-    r.f("__android_log_assert", |vm, c| { let (t, f) = unsafe { (cstr(x!(c, 1)), cstr(x!(c, 2))) }; let m = printf(&f, &mut Va::regs(c, 3)); vm.log(7, &t, &format!("assertion: {m}")); Err(Trap::New("Ljava/lang/InternalError;", format!("native assertion: {m}"))) });
+    r.f("__android_log_write", |vm, c| { let (t, m) = (native_string(x!(c, 1))?, native_string(x!(c, 2))?); vm.log(x!(c, 0) as i32, &t, &m); Ok(1) });
+    r.f("__android_log_buf_write", |vm, c| { let (t, m) = (native_string(x!(c, 2))?, native_string(x!(c, 3))?); vm.log(x!(c, 1) as i32, &t, &m); Ok(1) });
+    r.f("__android_log_print", |vm, c| { let (t, f) = (native_string(x!(c, 1))?, native_string(x!(c, 2))?); let m = printf(&f, &mut Va::regs(c, 3))?; vm.log(x!(c, 0) as i32, &t, &m); Ok(1) });
+    r.f("__android_log_vprint", |vm, c| {
+        let (t, f) = (native_string(x!(c, 1))?, native_string(x!(c, 2))?);
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let mut a = Va::list_guarded(x!(c, 3))?;
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let mut a = Va::list(x!(c, 3));
+        let m = printf(&f, &mut a)?;
+        vm.log(x!(c, 0) as i32, &t, &m);
+        Ok(1)
+    });
+    r.f("__android_log_buf_print", |vm, c| { let (t, f) = (native_string(x!(c, 2))?, native_string(x!(c, 3))?); let m = printf(&f, &mut Va::regs(c, 4))?; vm.log(x!(c, 1) as i32, &t, &m); Ok(1) });
+    r.f("__android_log_assert", |vm, c| { let (t, f) = (native_string(x!(c, 1))?, native_string(x!(c, 2))?); let m = printf(&f, &mut Va::regs(c, 3))?; vm.log(7, &t, &format!("assertion: {m}")); Err(Trap::New("Ljava/lang/InternalError;", format!("native assertion: {m}"))) });
     r.f("__android_log_is_loggable", |vm, c| Ok((x!(c, 0) as i32 >= vm.proc().least.max(4)) as u64));
     r.f("__android_log_is_loggable_len", |vm, c| Ok((x!(c, 0) as i32 >= vm.proc().least.max(4)) as u64));
 
     // ---- windows ----
     r.f("ANativeWindow_fromSurface", |vm, c| Ok(window_of(vm, c, x!(c, 1))));
-    r.f("ANativeWindow_acquire", |_, c| { win(x!(c, 0)).refs += 1; Ok(0) });
+    r.f("ANativeWindow_acquire", |_, c| { win_checked(x!(c, 0))?.refs += 1; Ok(0) });
     r.f("ANativeWindow_release", |_, c| { window_release(x!(c, 0)); Ok(0) });
     r.f("ANativeWindow_getWidth", |_, c| Ok(window_size(x!(c, 0)).0 as u64));
     r.f("ANativeWindow_getHeight", |_, c| Ok(window_size(x!(c, 0)).1 as u64));
-    r.f("ANativeWindow_getFormat", |_, c| Ok(win(x!(c, 0)).fmt as u64));
-    r.f("ANativeWindow_setBuffersGeometry", |_, c| { let w = win(x!(c, 0)); w.w = x!(c, 1) as i32; w.h = x!(c, 2) as i32; match x!(c, 3) as i32 {
+    r.f("ANativeWindow_getFormat", |_, c| Ok(win_checked(x!(c, 0))?.fmt as u64));
+    r.f("ANativeWindow_setBuffersGeometry", |_, c| { let w = win_checked(x!(c, 0))?; w.w = x!(c, 1) as i32; w.h = x!(c, 2) as i32; match x!(c, 3) as i32 {
         0 => {}
         f @ (1 | RGBX | RGB565 | RGB10 | YV12 | NV21 | P010) => w.fmt = f,
         // there is no such buffer: players try another format then
         _ => return Ok(-22i32 as u32 as u64),
     } Ok(0) });
     // what the colours of its pictures mean: BT.709 or not (bits 16 to 21), all 256 steps or only those from 16 to 235 (bits 27 to 29)
-    r.f("ANativeWindow_setBuffersDataSpace", |_, c| { let v = x!(c, 1) as u32; win(x!(c, 0)).means = match v >> 16 & 63 { 0 => None, k => Some((v >> 27 & 7 == 1, !(2..=5).contains(&k))) }; Ok(0) });
-    r.f("ANativeWindow_getBuffersDataSpace", |_, c| Ok(match win(x!(c, 0)).means { None => 0, Some((full, wide)) => (if full { 1 } else { 2 }) << 27 | 3 << 22 | (if wide { 1 } else { 4 }) << 16 }));
+    r.f("ANativeWindow_setBuffersDataSpace", |_, c| { let v = x!(c, 1) as u32; win_checked(x!(c, 0))?.means = match v >> 16 & 63 { 0 => None, k => Some((v >> 27 & 7 == 1, !(2..=5).contains(&k))) }; Ok(0) });
+    r.f("ANativeWindow_getBuffersDataSpace", |_, c| Ok(match win_checked(x!(c, 0))?.means { None => 0, Some((full, wide)) => (if full { 1 } else { 2 }) << 27 | 3 << 22 | (if wide { 1 } else { 4 }) << 16 }));
     r.f("ANativeWindow_lock", |_, c| {
-        let w = win(x!(c, 0));
+        let w = win_checked(x!(c, 0))?;
         let (ww, h) = window_size(x!(c, 0));
         if matches!(w.fmt, YV12 | NV21 | P010) {
             // a picture that nobody looks at any more is used again
@@ -134,7 +270,7 @@ pub fn functions(r: &mut dyn Table) {
             let q = x!(c, 1);
             let mut bits = f.px.as_ptr() as u64;
             if w.fmt == P010 { w.fine.resize(line * (h + h.div_ceil(2)), 0); bits = w.fine.as_mut_ptr() as u64; }
-            w32(q, ww as u32); w32(q + 4, h as u32); w32(q + 8, line as u32); w32(q + 12, w.fmt as u32); w64(q + 16, bits);
+            if !(w32(q, ww as u32) && write_native_u32_at(q, 4, h as u32) && write_native_u32_at(q, 8, line as u32) && write_native_u32_at(q, 12, w.fmt as u32) && write_native_u64_at(q, 16, bits)) { return Ok(-22i32 as u32 as u64); }
             w.now = Some(f);
             return Ok(0);
         }
@@ -145,11 +281,15 @@ pub fn functions(r: &mut dyn Table) {
         if f == Fmt::Rgba && !w.own && n >= ghost::BIG && ghost::size(w.ghost) != Some(n) { if w.ghost != 0 { ghost::give(w.ghost); } w.ghost = ghost::block(n); }
         w.locked = f == Fmt::Rgba && !w.own && ghost::size(w.ghost) == Some(n);
         let bits = if w.locked { w.ghost as u64 } else { let b = Rc::new(Bmp::new(ww.max(1), h.max(1), f)); let p = b.px.borrow_mut().as_mut_ptr() as u64; w.lock = Some(b); p };
-        w32(q, ww as u32); w32(q + 4, h as u32); w32(q + 8, ww as u32); w32(q + 12, w.fmt as u32); w64(q + 16, bits);
+        if !(w32(q, ww as u32) && write_native_u32_at(q, 4, h as u32) && write_native_u32_at(q, 8, ww as u32) && write_native_u32_at(q, 12, w.fmt as u32) && write_native_u64_at(q, 16, bits)) {
+            w.lock = None;
+            w.locked = false;
+            return Ok(-22i32 as u32 as u64);
+        }
         Ok(0)
     });
     r.f("ANativeWindow_unlockAndPost", |vm, c| {
-        let w = win(x!(c, 0));
+        let w = win_checked(x!(c, 0))?;
         w.sent += 1;
         if let Some(f) = w.now.take() {
             match w.fmt { NV21 => f.apart(), P010 => f.coarse(&w.fine), _ => {} }
@@ -180,36 +320,45 @@ pub fn functions(r: &mut dyn Table) {
     });
 
     // ---- assets ----
-    use crate::fw::assets::Asset;
-    fn aset(h: u64) -> &'static mut Asset { unsafe { &mut *(h as usize as *mut Asset) } }
     r.f("AAssetManager_fromJava", |vm, c| { let o = super::jni::deref(vm, c, x!(c, 1)); Ok(if o == 0 { 0 } else { vm.get_field(o, "mObject") }) });
-    r.f("AAssetManager_open", |vm, c| { let n = unsafe { cstr(x!(c, 1)) }; Ok(crate::fw::assets::open_native(vm, x!(c, 0), &format!("assets/{n}")).map_or(0, crate::handle)) });
-    r.f("AAsset_close", |_, c| { if x!(c, 0) != 0 { unsafe { drop(Box::from_raw(aset(x!(c, 0)))) } } Ok(0) });
-    r.f("AAsset_read", |_, c| { let n = aset(x!(c, 0)).read(unsafe { std::slice::from_raw_parts_mut(x!(c, 1) as usize as *mut u8, x!(c, 2) as usize) }); Ok(n as u64) });
-    r.f("AAsset_getLength", |_, c| Ok(aset(x!(c, 0)).size));
-    r.f("AAsset_getLength64", |_, c| Ok(aset(x!(c, 0)).size));
-    r.f("AAsset_getRemainingLength", |_, c| { let a = aset(x!(c, 0)); Ok(a.size - a.pos) });
-    r.f("AAsset_getBuffer", |_, c| { let a = aset(x!(c, 0)); if !a.comp { crate::mem::all(a.src); return Ok(a.src.as_ptr() as u64); } if a.whole.is_none() { let mut v = vec![0; a.size as usize]; a.pos = 0; a.read(&mut v); a.whole = Some(v); } Ok(a.whole.as_ref().unwrap().as_ptr() as u64) });
-    r.f("AAsset_seek", |_, c| { let a = aset(x!(c, 0)); let o = x!(c, 1) as i64; let p = match x!(c, 2) { 0 => o, 1 => a.pos as i64 + o, _ => a.size as i64 + o }; if p < 0 || p as u64 > a.size { return Ok(u64::MAX); } if a.comp && a.whole.is_none() { let mut v = vec![0; a.size as usize]; a.pos = 0; a.read(&mut v); a.whole = Some(v); } a.pos = p as u64; Ok(p as u64) });
+    r.f("AAssetManager_open", |vm, c| { let n = native_string(x!(c, 1))?; Ok(crate::fw::assets::open_native(vm, x!(c, 0), &format!("assets/{n}")).map_or(0, asset_handle)) });
+    r.f("AAsset_close", |_, c| { if x!(c, 0) != 0 { close_asset(x!(c, 0))?; } Ok(0) });
+    r.f("AAsset_read", |_, c| {
+        let a = aset(x!(c, 0))?;
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        {
+            let len = usize::try_from(a.size.saturating_sub(a.pos)).unwrap_or(usize::MAX).min(x!(c, 2) as usize).min(1 << 20);
+            let mut b = vec![0; len];
+            let pos = a.pos;
+            let n = a.read(&mut b);
+            if !super::jni::write_native_buffer(x!(c, 1), &b[..n]) { a.pos = pos; return Ok(-1i64 as u64); }
+            return Ok(n as u64);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { let n = a.read(unsafe { std::slice::from_raw_parts_mut(x!(c, 1) as usize as *mut u8, x!(c, 2) as usize) }); Ok(n as u64) }
+    });
+    r.f("AAsset_getLength", |_, c| Ok(aset(x!(c, 0))?.size));
+    r.f("AAsset_getLength64", |_, c| Ok(aset(x!(c, 0))?.size));
+    r.f("AAsset_getRemainingLength", |_, c| { let a = aset(x!(c, 0))?; Ok(a.size - a.pos) });
+    r.f("AAsset_getBuffer", |_, c| { let a = aset(x!(c, 0))?; if !a.comp { crate::mem::all(a.src); return Ok(a.src.as_ptr() as u64); } if a.whole.is_none() { let mut v = vec![0; a.size as usize]; a.pos = 0; a.read(&mut v); a.whole = Some(v); } Ok(a.whole.as_ref().unwrap().as_ptr() as u64) });
+    r.f("AAsset_seek", |_, c| { let a = aset(x!(c, 0))?; let o = x!(c, 1) as i64; let p = match x!(c, 2) { 0 => o, 1 => a.pos as i64 + o, _ => a.size as i64 + o }; if p < 0 || p as u64 > a.size { return Ok(u64::MAX); } if a.comp && a.whole.is_none() { let mut v = vec![0; a.size as usize]; a.pos = 0; a.read(&mut v); a.whole = Some(v); } a.pos = p as u64; Ok(p as u64) });
     for n in ["AAsset_openFileDescriptor", "AAsset_openFileDescriptor64"] {
         r.f(n, |vm, c| {
-            let a = aset(x!(c, 0));
+            let a = aset(x!(c, 0))?;
             let Some((p, at)) = &a.file else { return Ok(u64::MAX) };
             let Ok(fd) = vm.ext.files.open(p, 0, 0) else { return Ok(u64::MAX) };
-            w64(x!(c, 1), *at);
-            w64(x!(c, 2), a.size);
+            if !w64(x!(c, 1), *at) || !w64(x!(c, 2), a.size) { let _ = vm.ext.files.close(fd); return Ok(u64::MAX); }
             Ok(fd as u64)
         });
     }
-    r.f("AAsset_seek64", |_, c| { let a = aset(x!(c, 0)); let o = x!(c, 1) as i64; let p = match x!(c, 2) { 0 => o, 1 => a.pos as i64 + o, _ => a.size as i64 + o }; if p < 0 || p as u64 > a.size { return Ok(u64::MAX); } if a.comp && a.whole.is_none() { let mut v = vec![0; a.size as usize]; a.pos = 0; a.read(&mut v); a.whole = Some(v); } a.pos = p as u64; Ok(p as u64) });
-    r.f("AAsset_getRemainingLength64", |_, c| { let a = aset(x!(c, 0)); Ok(a.size - a.pos) });
-    r.f("AAsset_isAllocated", |_, c| Ok(aset(x!(c, 0)).comp as u64));
+    r.f("AAsset_seek64", |_, c| { let a = aset(x!(c, 0))?; let o = x!(c, 1) as i64; let p = match x!(c, 2) { 0 => o, 1 => a.pos as i64 + o, _ => a.size as i64 + o }; if p < 0 || p as u64 > a.size { return Ok(u64::MAX); } if a.comp && a.whole.is_none() { let mut v = vec![0; a.size as usize]; a.pos = 0; a.read(&mut v); a.whole = Some(v); } a.pos = p as u64; Ok(p as u64) });
+    r.f("AAsset_getRemainingLength64", |_, c| { let a = aset(x!(c, 0))?; Ok(a.size - a.pos) });
+    r.f("AAsset_isAllocated", |_, c| Ok(aset(x!(c, 0))?.comp as u64));
     // a folder: the names of its files, and which one comes next
-    fn folder(h: u64) -> &'static mut (Vec<std::ffi::CString>, usize) { unsafe { &mut *(h as usize as *mut _) } }
-    r.f("AAssetManager_openDir", |_, c| { let v: Vec<std::ffi::CString> = crate::fw::assets::files_in(x!(c, 0), &unsafe { cstr(x!(c, 1)) }).into_iter().filter_map(|n| std::ffi::CString::new(n).ok()).collect(); Ok(Box::into_raw(Box::new((v, 0usize))) as usize as u64) });
-    r.f("AAssetDir_getNextFileName", |_, c| { let d = folder(x!(c, 0)); d.1 += 1; Ok(d.0.get(d.1 - 1).map_or(0, |n| n.as_ptr() as usize as u64)) });
-    r.f("AAssetDir_rewind", |_, c| { folder(x!(c, 0)).1 = 0; Ok(0) });
-    r.f("AAssetDir_close", |_, c| { if x!(c, 0) != 0 { unsafe { drop(Box::from_raw(folder(x!(c, 0)))) } } Ok(0) });
+    r.f("AAssetManager_openDir", |_, c| { let n = native_string(x!(c, 1))?; let v: Vec<std::ffi::CString> = crate::fw::assets::files_in(x!(c, 0), &n).into_iter().filter_map(|n| std::ffi::CString::new(n).ok()).collect(); Ok(dir_handle((v, 0usize))) });
+    r.f("AAssetDir_getNextFileName", |_, c| { let d = folder(x!(c, 0))?; d.1 += 1; Ok(d.0.get(d.1 - 1).map_or(0, |n| n.as_ptr() as usize as u64)) });
+    r.f("AAssetDir_rewind", |_, c| { folder(x!(c, 0))?.1 = 0; Ok(0) });
+    r.f("AAssetDir_close", |_, c| { if x!(c, 0) != 0 { close_dir(x!(c, 0))?; } Ok(0) });
 
     // ---- loopers: the thread's Java looper ----
     r.f("ALooper_forThread", |vm, _| Ok(crate::fw::os::looper_of(vm) as u64));
@@ -233,9 +382,11 @@ pub fn functions(r: &mut dyn Table) {
     r.f("ALooper_pollAll", |vm, c| poll(vm, c, true));
     // a callback has come back: 0 means that it does not want to be called again
     r.f("<looper callback>", |vm, c| {
-        let (fd, all, back) = unsafe { let p = c.cpu.sp as usize as *const u64; (*p as i32, *p.add(1), *p.add(2)) };
+        let Some(words) = read_native_words(c.cpu.sp, 3) else { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native looper callback stack".into())); };
+        let (fd, all, back) = (words[0] as i32, words[1], words[2]);
         if x!(c, 0) as i32 == 0 { let l = crate::fw::os::looper_of(vm) as usize; vm.ext.fw.loopers[l].fds.retain(|f| f.fd != fd); }
-        c.cpu.sp += 32;
+        let Some(sp) = c.cpu.sp.checked_add(32) else { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native looper callback stack".into())); };
+        c.cpu.sp = sp;
         c.cpu.x[30] = back;
         let _ = all;
         Ok(-2i32 as u32 as u64)
@@ -244,15 +395,22 @@ pub fn functions(r: &mut dyn Table) {
     // ---- bitmaps ----
     fn handle(vm: &mut Vm, c: &Ctx) -> u64 { let o = super::jni::deref(vm, c, c.cpu.x[1]); if o == 0 { 0 } else { vm.get_field(o, "mNativePtr") } }
     fn native(vm: &mut Vm, c: &Ctx) -> Option<&'static Rc<Bmp>> { let h = handle(vm, c); if h == 0 { None } else { crate::fw::graphics::fat(h as i64); Some(bmp(h as i64)) } }
-    r.f("AndroidBitmap_getInfo", |vm, c| { let b = match native(vm, c) { Some(b) => b, None => return Ok(u64::MAX) }; let q = x!(c, 2); w32(q, b.w as u32); w32(q + 4, b.h as u32); w32(q + 8, b.stride() as u32); w32(q + 12, match b.fmt { Fmt::Rgba => 1, Fmt::Rgb565 => 4, Fmt::Argb4444 => 7, Fmt::F16 => 9, _ => 8 }); w32(q + 16, if b.opaque.get() { 1 } else { 0 }); Ok(0) });
+    r.f("AndroidBitmap_getInfo", |vm, c| {
+        let b = match native(vm, c) { Some(b) => b, None => return Ok(u64::MAX) };
+        let q = x!(c, 2);
+        if !(w32(q, b.w as u32) && write_native_u32_at(q, 4, b.h as u32) && write_native_u32_at(q, 8, b.stride() as u32) &&
+            write_native_u32_at(q, 12, match b.fmt { Fmt::Rgba => 1, Fmt::Rgb565 => 4, Fmt::Argb4444 => 7, Fmt::F16 => 9, _ => 8 }) &&
+            write_native_u32_at(q, 16, if b.opaque.get() { 1 } else { 0 })) { return Ok(u64::MAX); }
+        Ok(0)
+    });
     // a picture that is recycled meanwhile keeps its pixels until they are given back
     r.f("AndroidBitmap_lockPixels", |vm, c| {
         let Some(b) = native(vm, c) else { return Ok(u64::MAX) };
         let (h, o) = (handle(vm, c), super::jni::deref(vm, c, x!(c, 1)));
         if b.px.is_empty() || vm.get_field(o, "mRecycled") != 0 { return Ok(-2i32 as u32 as u64); }
-        vm.ext.fw.locked.push((h, b.clone()));
         b.need(0, b.h);
-        if x!(c, 2) != 0 { w64(x!(c, 2), b.px.borrow_mut().as_mut_ptr() as u64); }
+        if x!(c, 2) != 0 && !w64(x!(c, 2), b.px.borrow_mut().as_mut_ptr() as u64) { return Ok(u64::MAX); }
+        vm.ext.fw.locked.push((h, b.clone()));
         Ok(0)
     });
     r.f("AndroidBitmap_unlockPixels", |vm, c| {

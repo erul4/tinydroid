@@ -136,17 +136,24 @@ pub fn wait(vm: &mut Vm, c: &mut Ctx, set: u64, info: u64, end: u64) -> NRes {
 fn push(vm: &mut Vm, c: &mut Ctx, sig: u32, h: [u64; 4], code: i32, addr: u64) -> bool {
     let flags = h[1];
     let (a, n) = c.altstack;
-    let top = if flags & 0x0800_0000 != 0 && n != 0 && !(c.cpu.sp > a && c.cpu.sp <= a + n) { a + n } else { c.cpu.sp - 128 };
-    let sp = (top - SIZE - 16) & !15;
+    let Some(end) = a.checked_add(n) else { return false; };
+    let on_alt = n != 0 && c.cpu.sp > a && c.cpu.sp <= end;
+    let switch = flags & 0x0800_0000 != 0 && n != 0 && !on_alt;
+    let Some(top) = (if switch { Some(end) } else { c.cpu.sp.checked_sub(128) }) else { return false; };
+    let Some(sp) = top.checked_sub(SIZE + 16).map(|s| s & !15) else { return false; };
+    if (switch || on_alt) && sp < a { return false; }
     if c.cpu.bad(sp) { c.cpu.stop = None; return false; }
     // a stack that is full or gone: then the handler cannot run, and what it was for ends the app
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if !super::trap::buffer(sp, top - sp, true) { return false; }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
     if super::trap::catch(|| { let mut q = sp; while q < top { unsafe { let p = q as usize as *mut u8; p.write_volatile(p.read_volatile()); } q = (q | 4095) + 1; } }).is_none() { return false; }
     sl(sp, 128 + 464 + 16).fill(0);
     w32(sp, sig);
     w32(sp + 8, code as u32);
     w64(sp + 16, if addr != 0 || code > 0 { addr } else { 4321 | (vm.ext.uid() as u64) << 32 });
     let u = sp + 128;
-    w64(u + 16, a); w32(u + 24, if n == 0 { 2 } else { (top == a + n) as u32 }); w64(u + 32, n);
+    w64(u + 16, a); w32(u + 24, if n == 0 { 2 } else { (top == end) as u32 }); w64(u + 32, n);
     w64(u + 40, c.oldmask.take().unwrap_or(c.sigmask));
     w64(sp + REGS, addr);
     for i in 0..31 { w64(sp + REGS + 8 + i * 8, c.cpu.x[i as usize]); }

@@ -28,9 +28,47 @@ impl Surf {
     /// One that is not on the screen by itself
     pub fn aside(vm: &mut Vm, name: &str, w: i32, h: i32) -> Surf { vm.ext.fw.surf_id += 1; Surf { name: name.into(), id: vm.ext.fw.surf_id, w, h, alpha: 1., sx: 1., sy: 1., ..Default::default() } }
 }
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "macos"))]
+#[test]
+fn surface_texture_native_handle_registry_rejects_invalid_and_released_handles() {
+    assert!(surface_texture_clone(0x1234).is_none());
+    assert!(!surface_texture_release(0x1234));
+    let h = surface_texture_handle(Rc::new(RefCell::new(Surf::default()))) as i64;
+    let Some(cloned) = surface_texture_clone(h) else { panic!("registered handle rejected"); };
+    assert_eq!(Rc::strong_count(&cloned), 2);
+    assert!(surface_texture_release(h));
+    assert!(surface_texture_clone(h).is_none());
+    assert!(!surface_texture_release(h));
+}
 pub type SurfRc = Rc<RefCell<Surf>>;
 const HIDDEN: u32 = 4;
 const OPAQUE: u32 = 2;
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+static SURFACE_TEXTURE_HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+pub fn surface_texture_handle(s: SurfRc) -> u64 {
+    let h = crate::handle(s);
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    SURFACE_TEXTURE_HANDLES.get_or_init(Default::default).lock().unwrap().insert(h as usize);
+    h
+}
+fn surface_texture_valid(h: i64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { h != 0 && SURFACE_TEXTURE_HANDLES.get_or_init(Default::default).lock().unwrap().contains(&(h as usize)) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { h != 0 }
+}
+pub fn surface_texture_clone(h: i64) -> Option<SurfRc> {
+    if !surface_texture_valid(h) { return None; }
+    Some(sf(h).clone())
+}
+pub fn surface_texture_release(h: i64) -> bool {
+    if !surface_texture_valid(h) { return false; }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if !SURFACE_TEXTURE_HANDLES.get_or_init(Default::default).lock().unwrap().remove(&(h as usize)) { return false; }
+    unsafe { drop(Box::from_raw(h as usize as *mut SurfRc)); }
+    true
+}
 /// Nobody may take a picture of it (WindowManager.LayoutParams.FLAG_SECURE)
 const SECRET: u32 = 0x80;
 fn sf(h: i64) -> &'static SurfRc { unsafe { &*(h as usize as *const SurfRc) } }
@@ -837,7 +875,7 @@ pub fn register(n: &mut Nats) {
         let g = vm.global(a.r(4));
         let s: SurfRc = Rc::new(RefCell::new(Surf { st: g, ..Surf::aside(vm, "SurfaceTexture", 1, 1) }));
         if a.u(1) == 0 { let id = vm.ext.fw.surf_id; super::gl::egl(vm).tex.insert(id, a.u(2)); }
-        let h = crate::handle(s);
+        let h = surface_texture_handle(s);
         vm.set_field(a.r(0), "mSurfaceTexture", h);
         vm.set_field(a.r(0), "mProducer", h);
         Ok(0)
@@ -850,7 +888,7 @@ pub fn register(n: &mut Nats) {
     n.n("nativeReleaseTexImage", |_, _| Ok(0));
     n.n("nativeDetachFromGLContext", |vm, a| { if let Some(s) = st(vm, a) { let id = s.borrow().id; super::gl::egl(vm).tex.remove(&id); } Ok(0) });
     n.n("nativeAttachToGLContext", |vm, a| { if let Some(s) = st(vm, a) { let id = s.borrow().id; super::gl::egl(vm).tex.insert(id, a.u(1)); } Ok(0) });
-    fn st_free(vm: &mut Vm, a: A) -> NRes { let h = vm.get_field(a.r(0), "mSurfaceTexture") as i64; if h != 0 { let s = unsafe { *Box::from_raw(h as usize as *mut SurfRc) }; let g = std::mem::take(&mut s.borrow_mut().st); let id = s.borrow().id; super::gl::egl(vm).forget(id); s.borrow_mut().dead = true; s.borrow_mut().c = Content::None; vm.drop_global(g); vm.set_field(a.r(0), "mSurfaceTexture", 0); vm.set_field(a.r(0), "mProducer", 0); } Ok(0) }
+    fn st_free(vm: &mut Vm, a: A) -> NRes { let h = vm.get_field(a.r(0), "mSurfaceTexture") as i64; if h != 0 { let Some(s) = surface_texture_clone(h) else { return Ok(0); }; if !surface_texture_release(h) { return Ok(0); } let g = std::mem::take(&mut s.borrow_mut().st); let id = s.borrow().id; super::gl::egl(vm).forget(id); s.borrow_mut().dead = true; s.borrow_mut().c = Content::None; vm.drop_global(g); vm.set_field(a.r(0), "mSurfaceTexture", 0); vm.set_field(a.r(0), "mProducer", 0); } Ok(0) }
     n.n("nativeRelease", st_free);
     n.n("nativeFinalize", st_free);
     n.n("nativeIsReleased", |vm, a| Ok((vm.get_field(a.r(0), "mSurfaceTexture") == 0) as u64));

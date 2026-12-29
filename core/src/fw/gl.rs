@@ -444,7 +444,7 @@ fn own(vm: &mut Vm, c: &mut Context, p: &Plan, a: A) -> NRes {
             call(c, n, &[id, ix, 256, 0, &mut v[0] as *mut u32 as usize as u64, &mut v[1] as *mut u32 as usize as u64, buf.as_mut_ptr() as usize as u64]);
             let arr = matches!(p.p[2], P::Arr(_));
             for k in 0..2 {
-                if arr { let (r, o) = (a.r(s + 2 + k * 2), a.u(s + 3 + k * 2)); if r != 0 && o < vm.heap.len(r) { vm.heap.w32(r, 8 + o * 4, v[k]); } } else { let r = a.r(s + 2 + k); if r != 0 { unsafe { (super::buf_at(vm, r) as *mut u32).write_unaligned(v[k]); } } }
+                if arr { let (r, o) = (a.r(s + 2 + k * 2), a.u(s + 3 + k * 2)); if r != 0 && o < vm.heap.len(r) { vm.heap.w32(r, 8 + o * 4, v[k]); } } else { let r = a.r(s + 2 + k); if r != 0 { let p = super::buf_at(vm, r); if !super::write_guest_buffer(p as u64, &v[k].to_le_bytes()) { return err("Ljava/lang/IllegalArgumentException;", "Unwritable GLES ByteBuffer output"); } } }
             }
             text(vm, &buf)
         }

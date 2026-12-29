@@ -20,8 +20,20 @@ const SELF: u64 = 64;
 fn harmless(nr: u64) -> bool {
     matches!(nr, 17 | 23..=25 | 29 | 33..=38 | 43..=46 | 48..=50 | 52..=56 | 57 | 61..=64 | 66..=68 | 78..=80 | 88 | 98 | 99 | 113 | 132 | 134 | 135 | 140 | 141 | 144..=149 | 154..=156 | 159 | 160 | 163..=166 | 173 | 174..=177 | 214..=216 | 222 | 226 | 233 | 261 | 276 | 278 | 293 | 436)
 }
-fn copy(p: u64, n: u64) -> Vec<u8> { let mut v = vec![0u8; n as usize]; if super::trap::catch(|| unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, v.as_mut_ptr(), n as usize) }).is_none() { v.clear(); } v }
-fn back(p: u64, v: &[u8]) { unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p as usize as *mut u8, v.len()); } }
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+fn copy(p: u64, n: u64) -> Vec<u8> {
+    usize::try_from(n).ok().and_then(|n| super::trap::read_bytes(p, n)).unwrap_or_default()
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+fn copy(p: u64, n: u64) -> Vec<u8> {
+    let mut v = vec![0u8; n as usize];
+    if super::trap::catch(|| unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, v.as_mut_ptr(), n as usize) }).is_none() { v.clear(); }
+    v
+}
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+fn back(p: u64, v: &[u8]) -> bool { super::trap::write_bytes(p, v) }
+#[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+fn back(p: u64, v: &[u8]) -> bool { unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p as usize as *mut u8, v.len()); } true }
 /// The variables of the library that this address is in: where they are, and what is in them
 fn variables(vm: &mut Vm, pc: u64) -> Vec<(u64, Vec<u8>)> {
     let l = &vm.proc().maps;
@@ -41,6 +53,30 @@ fn variables(vm: &mut Vm, pc: u64) -> Vec<(u64, Vec<u8>)> {
 }
 /// A list of texts that ends with 0
 pub(super) fn texts(mut p: u64) -> Vec<String> { let mut v = vec![]; if p == 0 { return v; } loop { let s = r64(p); if s == 0 { return v; } v.push(unsafe { cstr(s) }); p += 8; } }
+
+/// Decode the child exec syscall into owned strings before opening the program.
+/// A zero argv or envp is an empty vector, but a zero pathname is not valid.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn exec_arguments(path: u64, argv: u64, envp: u64) -> Result<(String, Vec<String>, Vec<String>), i32> {
+    use super::trap::{read_bytes, string_bytes};
+    fn vector(mut at: u64, remaining: &mut usize) -> Result<Vec<String>, i32> {
+        let mut out = Vec::new();
+        if at == 0 { return Ok(out); }
+        loop {
+            *remaining = remaining.checked_sub(8).ok_or(7)?;
+            let ptr = u64::from_le_bytes(read_bytes(at, 8).ok_or(14)?.try_into().unwrap());
+            if ptr == 0 { return Ok(out); }
+            let b = string_bytes(ptr, (*remaining).min(128 << 10)).ok_or(14)?;
+            *remaining -= b.len() + 1;
+            out.push(String::from_utf8_lossy(&b).into_owned());
+            at = at.checked_add(8).ok_or(14)?;
+        }
+    }
+    let path = string_bytes(path, 4096).ok_or(14)?;
+    let mut remaining = 2 << 20;
+    Ok((String::from_utf8_lossy(&path).into_owned(),
+        vector(argv, &mut remaining)?, vector(envp, &mut remaining)?))
+}
 
 enum End { Program(Vec<String>, Vec<String>, String, [Option<Fd>; 3]), Over(i32) }
 pub fn fork(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
@@ -85,9 +121,15 @@ pub fn fork(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     (vm.proc().cwd, vm.proc().sigs) = (cwd, sigs);
     (c.cpu, c.sigmask, c.sigpend, c.altstack, c.pend) = (cpu, mask, late, alt, Pend::None);
     if let Some(w) = word { w32(a[4], w); }
-    for (at, was) in vars { let now = copy(at, was.len() as u64); for (i, (a, b)) in was.chunks(8).zip(now.chunks(8)).enumerate() { if a != b { back(at + i as u64 * 8, a); } } }
-    back(own, &numbers);
-    back(sp, &stack);
+    for (at, was) in vars {
+        let now = copy(at, was.len() as u64);
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        if now.len() != was.len() { return Ok(EAGAIN); }
+        for (i, (a, b)) in was.chunks(8).zip(now.chunks(8)).enumerate() {
+            if a != b && !back(at + i as u64 * 8, a) { return Ok(EAGAIN); }
+        }
+    }
+    if !back(own, &numbers) || !back(sp, &stack) { return Ok(EAGAIN); }
     let r = match end { None => return Ok(EAGAIN), Some(End::Program(argv, env, dir, f)) => exec::launch(vm, pid, argv, env, dir, f), Some(End::Over(k)) => exec::over(vm, pid, k) };
     if a[0] & 0x10_0000 != 0 && a[2] != 0 { w32(a[2], pid); }
     Ok(r.map_or(EAGAIN, |_| pid as u64))
@@ -119,7 +161,14 @@ fn child(vm: &mut Vm, c: &mut Ctx, pid: u32, over: &mut Option<i32>) -> Option<E
                     // the names of threads and the like belong to the parent
                     167 => 0,
                     221 => {
-                        let (path, mut argv, env, dir) = super::trap::catch(|| (unsafe { cstr(a[0]) }, texts(a[1]), texts(a[2]), vm.proc().cwd.clone()))?;
+                        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+                        let (path, mut argv, env) = match exec_arguments(a[0], a[1], a[2]) {
+                            Ok(args) => args,
+                            Err(e) => { c.cpu.w(0, -(e as i64) as u64); continue; }
+                        };
+                        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+                        let (path, mut argv, env) = super::trap::catch(|| (unsafe { cstr(a[0]) }, texts(a[1]), texts(a[2])))?;
+                        let dir = vm.proc().cwd.clone();
                         match exec::able(vm, &path, &dir) {
                             Err(e) => { vm.log(3, "exec", &format!("{path}: error {e}")); -(e as i64) as u64 }
                             Ok(()) => { let path = if path.contains('/') { path } else { format!("./{path}") }; if argv.is_empty() { argv.push(path); } else { argv[0] = path; } return Some(End::Program(argv, env, dir, [0, 1, 2].map(|i| vm.ext.files.get(i).ok()))); }
@@ -165,4 +214,14 @@ pub fn waitid(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let (pid, k) = match ended(vm, c, who, a[3], a[3] & 0x100_0000 != 0) { Ok(r) => r, Err(r) => return r };
     if a[2] != 0 { sl(a[2], 128).fill(0); if pid != 0 { for (at, v) in [(0, 17), (8, if k < 0 { 2 } else { 1 }), (16, pid), (20, vm.ext.uid()), (24, k.unsigned_abs())] { w32(a[2] + at, v); } } }
     Ok(0)
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "macos"))]
+#[test]
+fn child_memory_rejects_invalid_guest_ranges() {
+    assert!(copy(1, 8).is_empty());
+    assert!(copy(u64::MAX, 8).is_empty());
+    assert!(!back(1, b"child state"));
+    assert!(!back(u64::MAX - 3, b"child state"));
+    assert!(back(0, b""));
 }

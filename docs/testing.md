@@ -125,8 +125,9 @@ present before running the Darwin smoke test:
         /path/to/image target/hello-jni.apk target/darwin-jni-smoke 'JNI OK: 42'
 
 The expected text is read from the debug app's view tree only after it calls
-its ARM64 JNI method. The smoke test also checks that both JITs stay off and
-that the saved PNG is not blank.
+its ARM64 JNI method. This smoke script passes `--no-jit` to keep the interpreter
+gate independent of the ARM64 JIT enabled in normal Intel macOS builds. It also
+checks that the saved PNG is not blank.
 
 ### Fault recovery probe on Intel macOS
 
@@ -138,6 +139,172 @@ This standalone process verifies repeated recovery from reads and writes to a
 guard page, checking both the fault address and the instruction pointer before
 redirecting execution. It does not install a handler in Tinydroid or validate
 recovery inside JIT-generated code.
+
+### Interpreter memory fault recovery on Intel macOS
+
+    cargo test -p tinydroid --target x86_64-apple-darwin --no-default-features os::fault::tests
+    cargo test --profile quick -p tinydroid-core -p tinydroid \
+        --target x86_64-apple-darwin --no-default-features
+
+This test runs the ARM64 interpreter against an inaccessible guest instruction
+page, checks the fault address and PC, then executes a readable instruction.
+A subprocess performs an unrelated host read of the same inaccessible page
+and must terminate with a hardware signal. The data test covers scalar and
+vector instructions, a read across into a guard page, a write to a read-only
+page, and normal unaligned transfers. The atomic test covers fault and retry
+of scalar LDADD and 128-bit CASP on a read-only page. DEX JIT faults are not
+covered. The core's `a64::fast::tests::video_colours` still checks identical
+pixels, registers and iteration results on Darwin; its speed threshold is not
+enforced because Darwin deliberately routes structure memory accesses away
+from the shortcut that dereferences guest pointers outside the fault sites.
+
+`os::fault::tests::guarded_buffers_survive_concurrent_protection_changes`
+repeatedly changes the protection of a buffer's second page from another host
+thread while guarded HLE/JNI buffer reads and writes span both pages. Each
+transfer either completes or reports an inaccessible range without crashing
+the host. This races repeated `munmap`/fixed-address remap of the second page, and checks that guarded transfers either succeed or report an inaccessible range without crashing the host. It does not promise all-or-nothing output writes if a mapping changes mid-copy.
+
+### ARM64 JIT fault recovery on Intel macOS
+
+    cargo test --profile quick -p tinydroid --target x86_64-apple-darwin \
+        --no-default-features os::code:: -- --nocapture
+
+The test maps executable memory through separate RW and RX aliases, checks that
+RX writes and RW execution are rejected, and executes translated code. Fault
+cases compare scalar and vector state and fault addresses with the interpreter,
+including `ldr q0` and `str q0` crossing a page boundary; the cross-page store
+must not commit its writable half. A child also confirms an unrelated host fault
+still terminates with its hardware signal while the translated-code handler is
+installed. `ldadd` and 128-bit `casp` use the interpreter fallback and do not
+claim translated atomic fault recovery. The test verifies both fault with JIT
+active, preserve guest state and retry after restoring write permission.
+Native translated
+atomic recovery is not covered by that test. Normal Intel macOS builds now enable the ARM64 JIT;
+`--no-jit` keeps the interpreter path available and separately tested.
+
+`os::code::unrelated_host_fault_with_both_jit_spaces` maps both Darwin JIT
+code spaces with the signal handler installed, then confirms an unrelated host
+read of a protected page still terminates in a hardware signal. This checks
+that the DEX mapping does not widen ARM64 guest-fault recovery to host code.
+
+The syscall fixture checks the guest pointers at the syscall boundary: a
+buffer that crosses into a guard page must answer EFAULT and leave the
+readable part untouched, for `read`, `readv` (both the iovec table and its
+payload) and `getrandom`, and the same `readv` must succeed once the page is
+readable again. It then does the same for the other pointers the kernel
+implementation dereferences: structs it writes (`fstat`, `uname`,
+`clock_gettime`, `getcwd`), descriptor arrays and event structures (`pipe`,
+`socketpair`, `epoll_ctl`, `ppoll`), paths and message headers it reads
+(`openat`, `prctl`, `sendmsg`, `recvmsg`, `sendmmsg`), words it reads or
+writes in place (`futex`, `rt_sigaction`, `timer_create`, `sigaltstack`,
+`nanosleep`), socket addresses, directory entries, links, terminal sizes,
+`mincore`, `getcpu`, a clone tid word and a `process_vm_readv` destination.
+Valid pointers for the same calls must keep working. Build it like the JNI
+fixture, with `clang` and `ld.lld` available to `tests/apk.sh`:
+
+    SYS=/path/to/image tests/apk.sh tests/darwin-syscall target/darwin-syscall.apk
+    unzip -Z1 target/darwin-syscall.apk | grep -x lib/arm64-v8a/libbuffers.so
+    tests/darwin-headless.sh target/x86_64-apple-darwin/quick/tinydroid \
+        /path/to/image target/darwin-syscall.apk target/darwin-syscall-smoke \
+        'Syscall EFAULT OK: 42'
+
+Pointers outside the syscall boundary are not all validated yet: buffers an
+app hands to HLE and JNI code. Darwin clear-tid uses a guarded store and its
+read-only and unmapped-address cases are tested. Probes and copies still have
+windows in which another guest thread can change a mapping.
+On Intel macOS, NDK log tag/message/format strings and asset open/openDir paths
+now use the guarded native-string reader; a bad pointer becomes a guest
+`IllegalArgumentException`. NDK printf `%s` arguments are guarded too, including
+precision-limited strings. Darwin's libc HLE string operations `memchr`,
+`strlen`, `strnlen`, `strcmp`, `strncmp`, `strchr`, and `strrchr` now read
+through guarded byte accesses; `memcpy`, `memmove`, `memset`, and `memcmp` use
+staged guarded ranges. Optimized leaf dispatch is disabled for those matching
+fast-path entries so these guarded HLE handlers are reached. Darwin also routes
+`getentropy`, `arc4random_buf`, `posix_memalign` output, and abort-message strings
+through guarded accesses. Property API pointers and several other libc/HLE
+buffers are still under audit. The `__android_log_vprint`
+AArch64 `va_list` header,
+register-save areas, and stack arguments also use guarded reads; invalid data
+becomes a guest `IllegalArgumentException`. Other HLE pointer arguments are
+not covered. `AAsset_read` stages at most 1 MiB per call and uses a guarded
+write for its output; an inaccessible destination returns `-1` and restores
+the asset cursor. `ANativeWindow_lock`, `AndroidBitmap_getInfo`,
+`AndroidBitmap_lockPixels`, and asset file-descriptor outputs also use guarded
+writes on Darwin and return their existing failure value on an inaccessible
+destination. These output paths share the write-helper fault coverage but do
+not yet have a dedicated invalid-pointer APK fixture. Use trusted APKs during
+this stage. The two-byte language and country inputs to `AConfiguration` are
+also copied through the guard; inaccessible input becomes a guest
+`IllegalArgumentException`. `AFontMatcher_match` copies its family string and
+UTF-16 text buffer through guarded reads on Darwin, with invalid or oversized
+buffers reported as guest exceptions. The structured `__android_log_*` message
+callback also guards the struct fields and its tag/message strings. Font-match
+length and camera-list output pointers in `parts.rs` use guarded scalar writes
+on Darwin. ALooper poll result fields and the native callback stack frame also
+use guarded writes; invalid guest destinations become guest exceptions.
+
+On Intel macOS, the emulated fork/exec path also copies guest stack and
+library-state bytes through guarded read/write sites. Invalid guest ranges
+return the existing child-retry error instead of being dereferenced in Rust.
+The direct boundary test is
+`cargo test -p tinydroid-core --target x86_64-apple-darwin
+a64::child::child_memory_rejects_invalid_guest_ranges -- --exact`; the
+headless DEX, JNI, and syscall fixture smoke tests are recorded under
+`target/darwin-current-smoke/`. This does not close the remaining HLE/JNI
+pointer audit or all probe-to-use TOCTOU windows; the guarded JNI buffer race test covers only that transfer helper.
+
+On return from an `ALooper` native callback, Darwin also reads the saved
+callback frame through the guarded native-buffer reader. If native code has
+invalidated or moved the stack frame, the runtime reports a guest
+`IllegalArgumentException` rather than dereferencing it in the host.
+NDK structure outputs use checked base-plus-offset arithmetic before each
+guarded field write, so a near-`u64::MAX` guest pointer cannot wrap an output
+field address back into low host memory.
+On Darwin, `Bitmap.nativeCopyPixelsToBuffer` and
+`Bitmap.nativeCopyPixelsFromBuffer` stage their byte copies through guarded
+buffer helpers; an inaccessible direct `ByteBuffer` becomes a guest
+`IllegalArgumentException` instead of a host fault.
+`ImageDecoder.nCreate(ByteBuffer, ...)` uses the same staged guarded read on
+Darwin, rejecting an inaccessible source before decoding.
+The GLES `glGetActive*` ByteBuffer outputs are also written through the
+guarded helper after the renderer returns its values.
+ETC1 ByteBuffer inputs and outputs in `android.opengl.ETC1` are staged through
+the same helper; malformed ranges and inaccessible memory fail before codec
+loops touch the native pointer.
+
+### DEX JIT on Intel macOS
+
+Build a trace-enabled Darwin binary, then run the repeatable fixture check:
+
+    cargo build --profile quick -p tinydroid --target x86_64-apple-darwin
+    tests/darwin-dex-jit.sh target/x86_64-apple-darwin/quick/tinydroid \
+        /path/to/image "$HOME/Library/Android/sdk/build-tools/36.0.0/d8" \
+        target/darwin-dex-throw
+
+The script compares `TINYDROID_DEX=0` with `TINYDROID_DEX=all` using separate
+data directories. Normal Intel macOS builds enable DEX and ARM64 JIT when JIT
+is on; `--no-jit` retains the interpreter gate.
+Both runs must return 42 after catching divide-by-zero, null-array, bounds and
+invalid-cast exceptions; the JIT run must also report translated methods. This
+checks Java exception recovery/parity and executable mapping in use. It does
+not install a DEX fault handler or convert an arbitrary host hardware signal
+into a guest exception; an unrelated host fault must remain a host fault.
+Verification output for this fixture is stored outside version control at the
+supplied output path.
+
+The raw fixture requires the development-only `--raw` option, so use this APK
+fixture to repeat the interpreter/JIT parity check on the release binary:
+
+    BT="$HOME/Library/Android/sdk/build-tools/36.0.0" \
+    PF="$HOME/Library/Android/sdk/platforms/android-37.0/android.jar" \
+        tests/darwin-apk.sh tests/darwin-dex-throw target/darwin-dex-throw.apk
+    tests/darwin-dex-jit-apk.sh target/x86_64-apple-darwin/release/tinydroid \
+        /path/to/image target/darwin-dex-throw.apk target/darwin-dex-throw-release
+
+This checks the visible `Result: 42` and a non-empty 720×1280 screenshot in
+both release runs. The DEX JIT run must report translated methods. The APK
+fixture is debuggable so the runtime may inspect its UI; this does not change
+the restriction on automating non-debuggable APKs.
 
 ## Adding a test
 

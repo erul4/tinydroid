@@ -1,13 +1,18 @@
-//! Interpreter-only host for Intel macOS.
+//! Host runtime for Intel macOS.
 #[path = "../unix/fs.rs"]
 pub mod fs;
 #[path = "../unix/sock.rs"]
 pub mod sock;
 pub mod one;
 pub mod page;
+mod fault;
+mod code;
+pub use code::dex_space;
+#[cfg(target_arch = "x86_64")]
+pub use code::arm64_space;
 use std::os::fd::AsRawFd;
 
-pub fn init() {}
+pub fn init() { fault::init(); }
 pub fn random(b: &mut [u8]) { use std::io::Read; std::fs::File::open("/dev/urandom").unwrap().read_exact(b).unwrap(); }
 pub fn seal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }
 pub fn unseal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }

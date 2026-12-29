@@ -311,11 +311,19 @@ fn main() {
     if noadb { o.adb = None; }
     #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     if jit { tinydroid_core::a64::jit::offer(os::translate); tinydroid_core::dj::offer(os::java_code); }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    if jit {
+        tinydroid_core::dj::offer(os::dex_space);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    if jit {
+        tinydroid_core::a64::jit::offer(os::arm64_space);
+    }
     let _ = jit;
     #[cfg(target_os = "macos")]
     {
-        if o.serve.is_some() || o.cfg.net || o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() {
-            eprintln!("The Darwin host supports headless execution with optional loopback ADB only.");
+        if o.cfg.net || o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() || o.serve == Some(0) {
+            eprintln!("Darwin supports headless execution, loopback ADB and --serve with a nonzero port; guest networking and inherited browser descriptors are unsupported.");
             std::process::exit(2);
         }
     }
@@ -420,7 +428,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     web::home(&o.data, o.cfg.locale.split(',').next().unwrap_or(""), if o.cfg.net { o.proxy.as_deref() } else { Some("") });
     let t0 = std::time::Instant::now() - std::time::Duration::from_secs_f64(o.age);
     let sound = std::rc::Rc::new(std::cell::RefCell::new(Sound::default()));
-    let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { println!("http://localhost:{p}/"); serve::Serve::new(p)? } }), None => None };
+    let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { let listener = serve::Serve::new(p)?; println!("http://localhost:{p}/"); listener } }), None => None };
     let page = page.map(|mut w| { w.data = o.data.clone(); std::rc::Rc::new(std::cell::RefCell::new(w)) });
     let view = match &page { Some(w) => View::Page(w.clone(), (o.cfg.w, o.cfg.h)), #[cfg(windows)] None if o.window => View::Window, None => View::Nowhere };
     let host = Box::new(H { data: o.data.clone(), shelf: None, t0, seen: Default::default(), quiet: o.quiet, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: sound.clone(), view, fonts: Default::default() });

@@ -504,7 +504,10 @@ fn by_elem(c: &mut Cpu, i: u32, scalar: bool, q: u32, u: u32) {
     c.v[d] = r;
 }
 // ---- structure loads and stores ----
-pub fn ldst_multi(c: &mut Cpu, i: u32) { if i >> 24 & 1 != 0 || !fast::structs(c, i) { ldst_plain(c, i) } }
+pub fn ldst_multi(c: &mut Cpu, i: u32) {
+    // The fast path accesses raw guest pointers outside the Darwin fault sites.
+    if cfg!(all(target_arch = "x86_64", target_os = "macos")) || i >> 24 & 1 != 0 || !fast::structs(c, i) { ldst_plain(c, i) }
+}
 pub fn ldst_plain(c: &mut Cpu, i: u32) {
     let (q, load) = (i >> 30 & 1, i >> 22 & 1 != 0);
     let nr = rn(i);

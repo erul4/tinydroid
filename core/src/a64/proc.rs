@@ -566,10 +566,148 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
     }
 }
 /// One call of the kernel
-pub(crate) fn kernel(vm: &mut Vm, c: &mut Ctx, nr: u64, a: [u64; 6]) -> NRes { if reach(nr, &a) { super::trap::catch(|| syscall(vm, c, nr, a)).unwrap_or_else(|| { let s = super::trap::said(); if !s.is_empty() { vm.log(6, "native", &format!("syscall {nr}: {s}")); } Ok(-14i64 as u64) }) } else { Ok(-14i64 as u64) } }
+pub(crate) fn kernel(vm: &mut Vm, c: &mut Ctx, nr: u64, a: [u64; 6]) -> NRes {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if matches!(nr, 65 | 66) && a[2] > 1024 || nr == 270 && (a[2] > 1024 || a[4] > 1024) { return Ok(-22i64 as u64); }
+    // rt_sigreturn reads the whole signal frame from the guest stack
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if nr == 139 && !super::trap::buffer(c.cpu.sp, 1120, false) { return Ok(-14i64 as u64); }
+    if reach(nr, &a) { super::trap::catch(|| syscall(vm, c, nr, a)).unwrap_or_else(|| { let s = super::trap::said(); if !s.is_empty() { vm.log(6, "native", &format!("syscall {nr}: {s}")); } Ok(-14i64 as u64) }) } else { Ok(-14i64 as u64) } }
 /// Is there anything where a call that reads or writes a file wants to put it or have it from? To find out before somebody has the
 /// file in his hands is better than to fall with it.
 fn reach(nr: u64, a: &[u64; 6]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        // Darwin cannot catch a hardware fault in host code, so every guest
+        // pointer the implementation may dereference is probed first, with
+        // the direction and length it will use. NULL stays allowed exactly
+        // where the implementation allows it. A bad pointer in an argument
+        // the call would not have reached can therefore answer EFAULT
+        // instead of succeeding.
+        let buf = |p: u64, n: u64, w: bool| super::trap::buffer(p, n, w);
+        let opt = |p: u64, n: u64, w: bool| p == 0 || buf(p, n, w);
+        // a path: readable up to its end, and no longer than a path can be
+        let string = |p: u64| {
+            if p == 0 { return true; }
+            let mut at = p;
+            loop {
+                if at >= 1 << 47 || at - p > 4096 { return false; }
+                let end = (at | 4095) + 1;
+                if !buf(at, end - at, false) { return false; }
+                for q in at..end {
+                    if unsafe { *(q as usize as *const u8) } == 0 { return true; }
+                    if q - p >= 4096 { return false; }
+                }
+                at = end;
+            }
+        };
+        let iov = |t: u64, n: u64, w: bool| n <= 1024 && buf(t, n * 16, false) && (0..n).all(|k| buf(r64(t + k * 16), r64(t + k * 16 + 8), w));
+        // struct msghdr, its iovec payloads, control buffer and name
+        let msg = |m: u64, w: bool| {
+            if !buf(m, 56, w) { return false; }
+            let (name, namelen) = (r64(m), r32(m + 8) as u64);
+            let name_ok = if w { opt(name, 16, true) } else { name == 0 || (namelen <= 4096 && buf(name, namelen, false)) };
+            name_ok && iov(r64(m + 16), r64(m + 24), w) && r64(m + 40) <= 1 << 20 && opt(r64(m + 32), r64(m + 40), w)
+        };
+        let addr = |p: u64, n: u64| p == 0 || (n <= 4096 && buf(p, n, false));
+        let addr_out = |p: u64, n: u64| opt(p, 16, true) && opt(n, 4, true);
+        return match nr {
+            63 | 64 | 67 | 68 => buf(a[1], a[2], matches!(nr, 63 | 67)),
+            206 => buf(a[1], a[2], false) && addr(a[4], a[5]),
+            207 => buf(a[1], a[2], true) && addr_out(a[4], a[5]),
+            // Validate the iovec table here, then each payload in syscall(),
+            // so a transfer that already happened keeps its count.
+            65 | 66 => buf(a[1], a[2] * 16, false),
+            278 => buf(a[0], a[1], true),
+            98 => match a[1] as u32 & 0x7f {
+                0 | 9 => buf(a[0], 4, false) && opt(a[3], 16, false),
+                4 => buf(a[0], 4, false),
+                5 => buf(a[4], 4, true),
+                6..=8 | 13 => buf(a[0], 4, true) && opt(a[3], 16, false),
+                _ => true,
+            },
+            // a thread's parent/child tid words are written without a NULL
+            // check, a forked child's only when they are given
+            220 => (a[0] & 0x10_0000 == 0 || if a[0] & 0x1_0000 != 0 { buf(a[2], 4, true) } else { opt(a[2], 4, true) })
+                && (a[0] & 0x100_0000 == 0 || if a[0] & 0x1_0000 != 0 { buf(a[4], 4, true) } else { opt(a[4], 4, true) }),
+            56 | 48 | 33 | 34 | 53 | 35 | 27 => string(a[1]),
+            36 => string(a[0]) && string(a[2]),
+            38 | 276 => string(a[1]) && string(a[3]),
+            49 | 45 | 279 => string(a[0]),
+            167 => match a[0] { 15 => string(a[1]), 16 => buf(a[1], 16, true), _ => true },
+            80 => buf(a[1], 128, true),
+            79 => string(a[1]) && buf(a[2], 128, true),
+            78 => string(a[1]) && buf(a[2], a[3].min(4096), true),
+            17 => buf(a[0], 4096, true),
+            61 => buf(a[1], a[2], true),
+            43 | 44 => buf(a[1], 120, true),
+            25 => !matches!(a[1], 5 | 36) || buf(a[2], 2, true),
+            29 => match a[1] {
+                0x5401 => buf(a[2], 36, true),
+                0x5402..=0x5404 => buf(a[2], 36, false),
+                0x5413 => buf(a[2], 8, true),
+                0x5414 => buf(a[2], 8, false),
+                0x5421 => buf(a[2], 4, false),
+                0x541b | 0x540f | 0x5429 | 0x8004_5430 => buf(a[2], 4, true),
+                _ => true,
+            },
+            59 => buf(a[0], 8, true),
+            199 => buf(a[3], 8, true),
+            21 => a[1] == 2 || buf(a[3], 16, false),
+            22 => a[2].checked_mul(16).is_some_and(|n| buf(a[1], n, true)),
+            73 => a[1].checked_mul(8).is_some_and(|n| buf(a[0], n, true)) && opt(a[2], 16, false),
+            72 => a[0].div_ceil(64).checked_mul(8).is_some_and(|n| opt(a[1], n, true) && opt(a[2], n, true) && opt(a[3], n, true)) && opt(a[4], 16, false),
+            86 => buf(a[2], 32, false),
+            88 => string(a[1]) && opt(a[2], 32, false),
+            232 => buf(a[2], a[1].div_ceil(4096), true),
+            113 => buf(a[1], 16, true),
+            114 => opt(a[1], 16, true),
+            169 => buf(a[0], 16, true),
+            101 => buf(a[0], 16, false) && opt(a[1], 16, true),
+            115 => buf(a[2], 16, false) && opt(a[3], 16, true),
+            123 => buf(a[2], a[1].min(8).max(1), true),
+            121 => buf(a[1], 4, true),
+            168 => opt(a[0], 4, true) && opt(a[1], 4, true),
+            96 => opt(a[0], 4, true),
+            132 => opt(a[0], 24, false) && opt(a[1], 24, true),
+            134 => opt(a[1], 32, false) && opt(a[2], 32, true),
+            135 => opt(a[1], 8, false) && opt(a[2], 8, true),
+            136 => buf(a[0], 8, true),
+            137 => buf(a[0], 8, false) && opt(a[1], 128, true) && opt(a[2], 16, false),
+            133 => buf(a[0], 8, false),
+            107 => opt(a[1], 20, false) && buf(a[2], 4, true),
+            108 => buf(a[1], 32, true),
+            110 => buf(a[2], 32, false) && opt(a[3], 32, true),
+            160 => buf(a[0], 390, true),
+            163 => buf(a[1], 16, true),
+            261 => opt(a[3], 16, true),
+            165 => buf(a[1], 144, true),
+            153 => buf(a[0], 32, true),
+            179 => buf(a[0], 112, true),
+            270 => iov(a[1], a[2], true) && iov(a[3], a[4], false),
+            90 => opt(a[1], 24, true),
+            200 | 203 => addr(a[1], a[2]),
+            204 | 205 | 202 | 242 => addr_out(a[1], a[2]),
+            208 => match (a[1], a[2]) {
+                (1, 2 | 15) if a[3] != 0 && a[4] >= 4 => buf(a[3], 4, false),
+                (1, 20) if a[3] != 0 && a[4] >= 16 => buf(a[3], 16, false),
+                _ => true,
+            },
+            209 => opt(a[3], 4, true) && opt(a[4], 4, true),
+            211 => msg(a[1], false),
+            212 => msg(a[1], true),
+            243 | 269 => a[2].checked_mul(64).is_some_and(|n| buf(a[1], n, true)) && (0..a[2]).all(|k| msg(a[1] + k * 64, nr == 243)),
+            71 => opt(a[2], 8, true),
+            260 => opt(a[1], 4, true) && opt(a[3], 144, true),
+            95 => opt(a[2], 128, true),
+            _ => true,
+        };
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    reach_other(nr, a)
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+fn reach_other(nr: u64, a: &[u64; 6]) -> bool {
     if !matches!(nr, 63 | 64 | 67 | 68 | 206 | 207) || a[2] == 0 { return true; }
     let (p, e) = (a[1], a[1].wrapping_add(a[2].min(1 << 30) - 1));
     if p < 4096 || e < p || e >> 47 != 0 { return false; }
@@ -1266,7 +1404,13 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             if !vm.proc().exe.is_empty() && vm.proc().ctx.len() == 1 { return Err(Trap::Exit(a[0] as i32 & 255)); }
             // (whoever waits for its end looks at once at what it has written)
             if !c.late.is_empty() { super::jni::settle(vm, c); }
-            if c.clear_tid != 0 { let p = c.clear_tid; w32(p, 0); wake_futex(vm, p, 1); }
+            if c.clear_tid != 0 {
+                let p = c.clear_tid;
+                #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+                if super::trap::clear_tid(p) { wake_futex(vm, p, 1); }
+                #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+                { w32(p, 0); wake_futex(vm, p, 1); }
+            }
             // leave through the frame that started the thread
             c.cpu.pc = vm.proc().ret;
             c.cpu.x[0] = 0;

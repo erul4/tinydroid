@@ -61,6 +61,22 @@ pub fn buf_at(vm: &Vm, b: Ref) -> *mut u8 {
     let off = vm.get_field(b, "offset") as usize;
     unsafe { vm.heap.ptr(arr).add(8 + (off + pos << sh)) }
 }
+/// Read a buffer address that native code may have supplied to Java.
+#[doc(hidden)]
+pub fn read_guest_buffer(p: u64, n: usize) -> Option<Vec<u8>> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { crate::a64::trap::read_bytes(p, n) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { if n == 0 { Some(Vec::new()) } else { Some(unsafe { std::slice::from_raw_parts(p as usize as *const u8, n) }.to_vec()) } }
+}
+/// Write a buffer address that native code may have supplied to Java.
+#[doc(hidden)]
+pub fn write_guest_buffer(p: u64, b: &[u8]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { crate::a64::trap::write_bytes(p, b) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { if b.is_empty() { true } else { unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), p as usize as *mut u8, b.len()); }; true } }
+}
 /// A zip entry as a mapped slice. Stored entries need nothing; deflated ones are
 /// inflated once into a cache file, so the pages belong to the page cache.
 pub fn inflate_cached(vm: &mut Vm, z: &crate::zip::Zip, name: &str) -> Option<&'static [u8]> {

@@ -162,7 +162,7 @@ pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> { Some(f(vm, a)) }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> { Some(f()) }
 
-// No host fault handler is installed on Darwin. Only Rust panics can be caught.
+// Darwin does not unwind broad guards on hardware faults.
 #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
 pub fn guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64) -> Option<u64> { Some(f(a, b)) }
 #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
@@ -186,8 +186,134 @@ pub fn fault(r: &mut Regs, a: u64) -> bool {
     true
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+static FETCH: std::sync::OnceLock<unsafe extern "C" fn(u64) -> u64> = std::sync::OnceLock::new();
+
+/// The host fetches one aligned word, returning a value above u32::MAX on a fault.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn provide_fetch(read: unsafe extern "C" fn(u64) -> u64) { assert!(FETCH.set(read).is_ok()); }
+
 /// Can these four bytes be read?
 pub fn word(p: u64) -> Option<u32> {
     if p & 3 != 0 || p.wrapping_sub(0x1000) >= (1 << 47) - 0x1000 { return None; }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if let Some(read) = FETCH.get() { return u32::try_from(unsafe { read(p) }).ok(); }
     catch(|| unsafe { (p as usize as *const u32).read_volatile() })
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+type Data = unsafe fn(u64, *mut u8, usize, bool) -> u64;
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(super) static DATA: std::sync::OnceLock<Data> = std::sync::OnceLock::new();
+
+/// Register the host's guarded data access. Zero means success; otherwise the return
+/// value is the fault address.
+///
+/// # Safety
+/// The callback must limit each transfer to its specified width and direction
+/// and must not dereference the host buffer beyond that transfer.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub unsafe fn provide_data(access: Data) { assert!(DATA.set(access).is_ok()); }
+
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+type Cas = unsafe fn(u64, &mut [u64; 4], usize) -> u64;
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(super) static CAS: std::sync::OnceLock<Cas> = std::sync::OnceLock::new();
+
+/// Register guarded compare-exchange. The buffer holds expected and replacement
+/// values (two words each). On success, the expected words receive the observed value.
+/// A nonzero return reports a guest fault address.
+///
+/// # Safety
+/// The callback must implement atomic compare-exchange for a naturally aligned
+/// guest address of the requested width, or report a fault.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub unsafe fn provide_cas(cas: Cas) { assert!(CAS.set(cas).is_ok()); }
+
+/// Darwin does not catch arbitrary Rust frames. Probe each page through the
+/// explicit guest access sites before passing a guest buffer to host code.
+/// A locked compare-exchange with expected and replacement zero probes write
+/// permission without changing the byte, even when the comparison fails.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(super) fn buffer(p: u64, n: u64, write: bool) -> bool {
+    if n == 0 { return true; }
+    let Some(end) = p.checked_add(n - 1) else { return false; };
+    if p < 4096 || end >= 1 << 47 { return false; }
+    let (Some(read), Some(cas)) = (DATA.get(), CAS.get()) else { return false; };
+    let mut at = p;
+    loop {
+        let fault = if write { unsafe { cas(at, &mut [0; 4], 1) } }
+            else { unsafe { read(at, &mut 0u8, 1, false) } };
+        if fault != 0 { return false; }
+        if at >> 12 == end >> 12 { return true; }
+        at = (at | 4095) + 1;
+    }
+}
+
+/// Clear the guest's thread ID with a fault-contained store. The mapping
+/// may have changed since the address was registered.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn clear_tid(p: u64) -> bool {
+    if !(4096..=(1 << 47) - 4).contains(&p) { return false; }
+    let mut zero = 0u32;
+    DATA.get().is_some_and(|store| unsafe { store(p, (&mut zero as *mut u32).cast(), 4, true) == 0 })
+}
+
+/// Copy a NUL-terminated guest byte string without dereferencing the original
+/// pointer in Rust, and without reading past its first terminator.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(super) fn string_bytes(p: u64, limit: usize) -> Option<Vec<u8>> {
+    let access = DATA.get()?;
+    let mut bytes = Vec::new();
+    for i in 0..limit {
+        let at = p.checked_add(i as u64)?;
+        if !(4096..1 << 47).contains(&at) { return None; }
+        let mut b = 0u8;
+        if unsafe { access(at, &mut b, 1, false) } != 0 { return None; }
+        if b == 0 { return Some(bytes); }
+        bytes.push(b);
+    }
+    None
+}
+
+/// Copy between a host buffer and a guest address through the same fault sites
+/// as the interpreter. Each individual access stays within one page.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+fn transfer(p: u64, b: *mut u8, len: usize, write: bool) -> bool {
+    if len == 0 { return true; }
+    if p < 4096 || p.checked_add(len as u64).is_none_or(|e| e > 1 << 47) { return false; }
+    let Some(access) = DATA.get() else { return false; };
+    let mut i = 0;
+    while i < len {
+        let at = p + i as u64;
+        let room = (len - i).min(4096 - (at as usize & 4095));
+        let n = if room >= 16 { 16 } else { room.next_power_of_two() >> usize::from(!room.is_power_of_two()) };
+        if unsafe { access(at, b.add(i), n, write) } != 0 { return false; }
+        i += n;
+    }
+    true
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(super) fn read_utf16(p: u64, n: usize) -> Option<Vec<u16>> {
+    if n > 8 << 20 { return None; }
+    let mut out = vec![0u16; n];
+    transfer(p, out.as_mut_ptr().cast(), n * 2, false).then_some(out)
+}
+
+/// Preflight all destination pages; the stores are themselves guarded in case
+/// the mapping changes after the preflight.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) fn write_bytes(p: u64, b: &[u8]) -> bool {
+    buffer(p, b.len() as u64, true) && transfer(p, b.as_ptr().cast_mut(), b.len(), true)
+}
+
+/// Stage a guest input buffer before changing any VM state.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub(crate) fn read_bytes(p: u64, n: usize) -> Option<Vec<u8>> {
+    if !buffer(p, n as u64, false) { return None; }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).ok()?;
+    out.resize(n, 0);
+    transfer(p, out.as_mut_ptr(), n, false).then_some(out)
 }

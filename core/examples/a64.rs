@@ -2,7 +2,7 @@
 //! a64 <lib.so> <symbols of nm> <answers: name rounds sum ms> [name ...]
 //! JIT=0 only interprets, JIT=less does without what is newer than x86-64-v2.
 use tinydroid_core::a64::cpu::*;
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(unix, target_arch = "x86_64", not(target_os = "macos")))]
 #[path = "../../host/src/unix/code.rs"]
 mod code;
 #[cfg(windows)]
@@ -10,9 +10,9 @@ mod code;
 mod code;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     { let j = std::env::var("JIT").unwrap_or_default(); if j != "0" { code::provide(8 << 20, j == "less", 0).unwrap(); } }
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, target_arch = "x86_64", not(target_os = "macos")))]
     code::catch(11);
     #[cfg(windows)]
     code::catch();

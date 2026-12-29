@@ -622,7 +622,8 @@ mod tests {
             };
             let (a, b) = (go(&code), go(&plain));
             assert!(a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3, "width {w}");
-            if w > 100 { assert!(a.4 * 10 < b.4, "not taken: {} of {}", a.4, b.4); }
+            // Darwin keeps this raw-pointer structure shortcut off until its accesses have fault recovery.
+            if w > 100 && !cfg!(all(target_arch = "x86_64", target_os = "macos")) { assert!(a.4 * 10 < b.4, "not taken: {} of {}", a.4, b.4); }
         }
     }
     /// Whatever the tables lead to does what simd.rs does lane by lane.

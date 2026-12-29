@@ -64,6 +64,17 @@ def wait_for(resumed):
     raise AssertionError(f'Activity not resumed: {resumed}')
 
 
+def wait_for_resume_log():
+    # Activity state can say RESUMED before the app's onResume callback logs.
+    end = time.monotonic() + 12
+    while time.monotonic() < end:
+        r = a('logcat', '-d', '-v', 'tag', '-s', 'Hello:I')
+        if re.search(r'\bonResume\b', r.stdout):
+            return
+        time.sleep(.2)
+    raise AssertionError('Hello did not log onResume within 12 seconds')
+
+
 def start():
     assert 'Starting:' in a('shell', 'am', 'start', '-n', activity).stdout
     wait_for('id.tinydroid.hello')
@@ -93,7 +104,7 @@ with (run/'device.log').open('wb') as log:
         assert re.search(rf'^{re.escape(serial)}\s+device\s', command(*base, 'devices', '-l').stdout, re.M)
         assert 'Success' in a('install', '-r', debug).stdout
         start()
-        assert 'onResume' in a('logcat', '-d', '-v', 'tag', '-s', 'Hello:I').stdout
+        wait_for_resume_log()
         before = dump('before.xml')
         assert any(n.get('text') == 'Halo dari Tinydroid' for n in before)
         button = next(n for n in before if n.get('resource-id', '').endswith(':id/btn'))

@@ -54,7 +54,7 @@ pub fn functions(r: &mut dyn Table) {
     macro_rules! x { ($c:ident, $i:expr) => { $c.cpu.x[$i] } }
     r.f("eglGetError", |vm, _| Ok(error(vm) as u64));
     let mut r = Fresh(r);
-    fn made(vm: &mut Vm, cfg: u64, nat: u64) -> u64 { if nat < 4096 { return fail(vm, BAD_NATIVE_WINDOW); } let w = super::ndk::window_surface(nat); create_window(vm, cfg as u32, w, nat) }
+    fn made(vm: &mut Vm, cfg: u64, nat: u64) -> u64 { let Some(w) = super::ndk::window_surface(nat) else { return fail(vm, BAD_NATIVE_WINDOW); }; create_window(vm, cfg as u32, w, nat) }
     for n in ["eglGetDisplay", "eglGetPlatformDisplay", "eglGetPlatformDisplayEXT"] { r.f(n, |_, _| Ok(1)); }
     r.f("eglInitialize", |_, c| { out(x!(c, 1), 1); out(x!(c, 2), 4); Ok(1) });
     for n in ["eglTerminate", "eglWaitGL", "eglWaitNative", "eglWaitClient", "eglSwapInterval", "eglDestroySyncKHR", "eglDestroySync", "eglSignalSyncKHR", "eglSetDamageRegionKHR"] { r.f(n, |_, _| Ok(1)); }
@@ -92,7 +92,7 @@ pub fn functions(r: &mut dyn Table) {
     r.f("eglGetNativeClientBufferANDROID", |vm, c| Ok(if x!(c, 0) < 4096 { fail(vm, BAD_PARAMETER) } else { x!(c, 0) }));
     for n in ["eglCreateImageKHR", "eglCreateImage"] {
         r.f(n, |vm, c| {
-            let i = match x!(c, 2) as u32 { 0x30b1 => Image::Tex(x!(c, 3) as u32), 0x3140 if x!(c, 3) >= 4096 => Image::Hard(super::pict::held(x!(c, 3))), 0x3140 => return Ok(fail(vm, BAD_PARAMETER)), _ => return Ok(fail(vm, BAD_ATTRIBUTE)) };
+            let i = match x!(c, 2) as u32 { 0x30b1 => Image::Tex(x!(c, 3) as u32), 0x3140 => match super::pict::held(x!(c, 3)) { Ok(h) => Image::Hard(h), Err(_) => return Ok(fail(vm, BAD_PARAMETER)) }, _ => return Ok(fail(vm, BAD_ATTRIBUTE)) };
             let e = egl(vm);
             let h = (1..).map(|k| 0x4000 + k * 16).find(|h| !e.images.contains_key(h)).unwrap();
             e.images.insert(h, i);

@@ -10,9 +10,19 @@ use crate::vm::*;
 const LOCAL: u64 = 1;
 const GLOBAL: u64 = 2;
 const WEAK: u64 = 3;
-fn r32(p: u64) -> u32 { unsafe { (p as usize as *const u32).read_unaligned() } }
+fn r32(p: u64) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::trap::read_bytes(p, 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { (p as usize as *const u32).read_unaligned() } }
+}
 fn w32(p: u64, v: u32) { unsafe { (p as usize as *mut u32).write_unaligned(v) } }
-fn r64(p: u64) -> u64 { unsafe { (p as usize as *const u64).read_unaligned() } }
+fn r64(p: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::trap::read_bytes(p, 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { (p as usize as *const u64).read_unaligned() } }
+}
 fn w64(p: u64, v: u64) { unsafe { (p as usize as *mut u64).write_unaligned(v) } }
 
 pub fn local(c: &mut Ctx, r: Ref) -> u64 { if r == 0 { return 0; } c.locals.push(r); (c.locals.len() as u64 - 1) << 3 | LOCAL }
@@ -35,7 +45,13 @@ pub fn deref(vm: &Vm, c: &Ctx, h: u64) -> Ref {
 }
 /// Method and field ids point at a small record, in case somebody looks inside.
 fn mid(vm: &mut Vm, m: MethodId) -> u64 { let p = vm.proc(); if let Some(a) = p.mids.get(&m) { return *a; } let a = g_alloc(48, 16); unsafe { std::ptr::write_bytes(a as usize as *mut u8, 0, 48); } let x = vm.mth(m); w32(a, 0); w32(a + 4, x.access()); w32(a + 12, x.didx as u32); w32(a + 40, m); w32(a + 44, 0x4d49_4421); p.mids.insert(m, a); a }
-fn mid_of(a: u64) -> Result<MethodId, Trap> { if a < 4096 || a & 15 != 0 || r32(a + 44) != 0x4d49_4421 { return Err(Trap::New("Ljava/lang/InternalError;", format!("JNI call with {a:#x}, which is no jmethodID"))); } Ok(r32(a + 40)) }
+fn mid_of(a: u64) -> Result<MethodId, Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    let m = read_native_method_id(a);
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    let m = (a >= 4096 && a & 15 == 0 && r32(a + 44) == 0x4d49_4421).then(|| r32(a + 40));
+    m.ok_or_else(|| Trap::New("Ljava/lang/InternalError;", format!("JNI call with {a:#x}, which is no jmethodID")))
+}
 
 pub fn setup(vm: &mut Vm) {
     // the two function tables
@@ -101,16 +117,38 @@ fn raise(_vm: &mut Vm, _c: &mut Ctx, cl: &'static str, msg: String) -> NRes {
     Err(Trap::New(cl, msg))
 }
 /// Slots of a call, from varargs, a va_list or a jvalue array.
-fn args(vm: &mut Vm, c: &mut Ctx, m: MethodId, mode: u8, at: usize) -> Vec<u32> {
+fn args(vm: &mut Vm, c: &mut Ctx, m: MethodId, mode: u8, at: usize) -> Result<Vec<u32>, Trap> {
     let sh = vm.mshorty(m);
     let mut v = Vec::with_capacity(sh.len() * 2);
     let mut push = |vm: &Vm, c: &Ctx, t: u8, x: u64, f: bool| match t { b'J' => { v.push(x as u32); v.push((x >> 32) as u32); } b'D' => { v.push(x as u32); v.push((x >> 32) as u32); } b'F' => v.push(if f { (f64::from_bits(x) as f32).to_bits() } else { x as u32 }), b'L' | b'[' => v.push(deref(vm, c, x)), b'Z' => v.push((x as u8 != 0) as u32), b'B' => v.push(x as i8 as i32 as u32), b'C' => v.push(x as u16 as u32), b'S' => v.push(x as i16 as i32 as u32), _ => v.push(x as u32) };
-    if mode == 2 { let p = c.cpu.x[at]; for (i, t) in sh[1..].iter().enumerate() { push(vm, c, *t, r64(p + i as u64 * 8), false); } }
-    else {
-        let mut a = if mode == 0 { Va::regs(c, at) } else { Va::list(c.cpu.x[at]) };
-        for t in &sh[1..] { let x = if matches!(*t, b'F' | b'D') { a.d().to_bits() } else { a.i() }; push(vm, c, *t, x, true); }
+    if mode == 2 {
+        let p = c.cpu.x[at];
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let raw = read_native_values(p, sh.len().saturating_sub(1)).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Unreadable or oversized JNI argument array".into()))?;
+        for (i, t) in sh[1..].iter().enumerate() {
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            let x = raw[i];
+            #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+            let x = r64(p + i as u64 * 8);
+            push(vm, c, *t, x, false);
+        }
     }
-    v
+    else {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let raw = if mode == 1 { Some(read_native_va(c.cpu.x[at], &sh[1..]).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Unreadable or invalid JNI va_list".into()))?) } else { None };
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let mut a = Va::regs(c, if mode == 0 { at } else { 8 });
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let mut a = if mode == 0 { Va::regs(c, at) } else { Va::list(c.cpu.x[at]) };
+        for (i, t) in sh[1..].iter().enumerate() {
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            let x = if let Some(raw) = &raw { raw[i] } else if matches!(*t, b'F' | b'D') { a.d().to_bits() } else { a.i() };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+            let x = if matches!(*t, b'F' | b'D') { a.d().to_bits() } else { a.i() };
+            push(vm, c, *t, x, true);
+        }
+    }
+    Ok(v)
 }
 /// Continuation of every call into Java: st = [shorty character, object handed back].
 fn returned(vm: &mut Vm, st: &[u32], r: Result<u64, Ref>) -> NRes {
@@ -130,7 +168,7 @@ fn call(vm: &mut Vm, c: &mut Ctx, t: u8, kind: u8, mode: u8) -> NRes {
     let m = mid_of(mp)?;
     if vm.trace & T_JNI != 0 { let s = vm.mpretty(m); vm.log(3, "jni", &format!("call {s}")); }
     if !c.late.is_empty() { settle(vm, c); }
-    let mut a = args(vm, c, m, mode, at);
+    let mut a = args(vm, c, m, mode, at)?;
     if kind == 2 {
         let k = vm.mth(m).class;
         let th = vm.t();
@@ -164,6 +202,12 @@ fn loader_here(vm: &mut Vm, c: &Ctx) -> u32 {
 }
 fn member(vm: &mut Vm, c: &mut Ctx, st: bool, method: bool) -> NRes {
     let k = cls(vm, c, c.cpu.x[1])?;
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    let (n, s) = match (guest_string(c.cpu.x[2]), guest_string(c.cpu.x[3])) {
+        (Some(n), Some(s)) => (n, s),
+        _ => return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI member name or signature".into()),
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
     let (n, s) = unsafe { (cstr(c.cpu.x[2]), cstr(c.cpu.x[3])) };
     let th = vm.t();
     vm.ensure_init(th, k)?;
@@ -177,8 +221,116 @@ fn member(vm: &mut Vm, c: &mut Ctx, st: bool, method: bool) -> NRes {
 fn esz(t: u8) -> u32 { match t { b'Z' | b'B' => 0, b'C' | b'S' => 1, b'I' | b'F' => 2, _ => 3 } }
 fn arr(vm: &Vm, c: &Ctx, i: usize) -> Result<Ref, Trap> { let r = deref(vm, c, c.cpu.x[i]); if r == 0 { Err(Trap::New("Ljava/lang/NullPointerException;", "JNI array is null".into())) } else { Ok(r) } }
 fn alen(vm: &Vm, r: Ref) -> (u32, u32) { let k = vm.heap.class_of(r); let s = vm.heap.layouts[k as usize].shift as u32; (vm.heap.len(r), s) }
-fn copy_out(vm: &mut Vm, c: &mut Ctx, copied: usize) -> NRes { let r = arr(vm, c, 1)?; let (n, s) = alen(vm, r); let b = (n as u64) << s; let p = g_alloc(b + 8, 16); unsafe { std::ptr::copy_nonoverlapping(vm.heap.ptr(r).add(8), p as usize as *mut u8, b as usize); } if c.cpu.x[copied] != 0 { unsafe { *(c.cpu.x[copied] as usize as *mut u8) = 1; } } Ok(p) }
-fn copy_in(vm: &mut Vm, c: &mut Ctx) -> NRes { let r = arr(vm, c, 1)?; let (n, s) = alen(vm, r); let (p, mode) = (c.cpu.x[2], c.cpu.x[3] as u32); if mode != 2 { unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, vm.heap.ptr(r).add(8), (n as usize) << s); } } if mode != 1 { g_free(p); } Ok(0) }
+/// Set the optional JNI jboolean output before allocating the copy.
+fn copied_flag(p: u64) -> Result<(), Trap> {
+    if p == 0 { return Ok(()); }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if !super::trap::write_bytes(p, &[1]) {
+        return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Unwritable JNI isCopy output".into()));
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    unsafe { *(p as usize as *mut u8) = 1; }
+    Ok(())
+}
+/// Read an app-owned native buffer through Darwin's guest-memory guard.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn read_native_buffer(p: u64, n: usize) -> Option<Vec<u8>> { super::trap::read_bytes(p, n) }
+/// Decode a JNI jvalue array through Darwin's guest-memory guard.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn read_native_values(p: u64, count: usize) -> Option<Vec<u64>> {
+    let n = count.checked_mul(8)?;
+    if n == 0 { return Some(Vec::new()); }
+    let b = read_native_buffer(p, n)?;
+    Some(b.chunks_exact(8).map(|x| u64::from_le_bytes(x.try_into().unwrap())).collect())
+}
+/// Validate and read the method index from a JNI method-id record.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn read_native_method_id(p: u64) -> Option<u32> {
+    if p < 4096 || p & 15 != 0 { return None; }
+    let at = p.checked_add(40)?;
+    let b = read_native_buffer(at, 8)?;
+    (u32::from_le_bytes(b[4..8].try_into().unwrap()) == 0x4d49_4421).then(|| u32::from_le_bytes(b[..4].try_into().unwrap()))
+}
+/// Read JNI va_list arguments without dereferencing guest pointers in the host.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn read_native_va(p: u64, types: &[u8]) -> Option<Vec<u64>> {
+    if types.is_empty() { return Some(Vec::new()); }
+    let h = read_native_buffer(p, 32)?;
+    let word = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+    let (mut stack, gt, vt, offsets) = (word(0), word(8), word(16), word(24));
+    let (mut go, mut vo) = (offsets as u32 as i32, (offsets >> 32) as u32 as i32);
+    if !(-64..=0).contains(&go) || go % 8 != 0 || !(-128..=0).contains(&vo) || vo % 16 != 0 { return None; }
+    let address = |top: u64, off: i32| if off < 0 { top.checked_sub((-off) as u64) } else { top.checked_add(off as u64) };
+    let read = |at: u64| read_native_values(at, 1).map(|mut v| v.remove(0));
+    let mut gp = Vec::new();
+    while go < 0 { gp.push(read(address(gt, go)?)?); go += 8; }
+    let mut fp = Vec::new();
+    while vo < 0 { fp.push(read(address(vt, vo)?)?); vo += 16; }
+    let (mut gi, mut fi) = (0, 0);
+    let mut out = Vec::with_capacity(types.len());
+    for t in types {
+        let f = matches!(*t, b'F' | b'D');
+        let v = if f && fi < fp.len() { let x = fp[fi]; fi += 1; x }
+            else if !f && gi < gp.len() { let x = gp[gi]; gi += 1; x }
+            else { let x = read(stack)?; stack = stack.checked_add(8)?; x };
+        out.push(v);
+    }
+    Some(out)
+}
+/// Write a JNI output buffer through Darwin's guest-memory guard.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn write_native_buffer(p: u64, b: &[u8]) -> bool { super::trap::write_bytes(p, b) }
+fn write_native_u64(p: u64, v: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { write_native_buffer(p, &v.to_le_bytes()) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { w64(p, v); true }
+}
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn read_native_string(p: u64) -> Option<String> { super::trap::string_bytes(p, 1 << 20).map(|s| String::from_utf8_lossy(&s).into_owned()) }
+fn native_symbol_string(p: u64) -> Option<String> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { read_native_string(p) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Some(unsafe { cstr(p) }) }
+}
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+fn guest_string(p: u64) -> Option<String> { read_native_string(p) }
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+#[doc(hidden)]
+pub fn read_attach_name(p: u64) -> Option<String> {
+    if p == 0 { return Some(String::new()); }
+    let args = read_native_buffer(p, 16)?;
+    let name = u64::from_le_bytes(args[8..16].try_into().unwrap());
+    if name == 0 { Some(String::new()) } else { guest_string(name) }
+}
+
+fn copy_out(vm: &mut Vm, c: &mut Ctx, copied: usize) -> NRes { let r = arr(vm, c, 1)?; let (n, s) = alen(vm, r); copied_flag(c.cpu.x[copied])?; let b = (n as u64) << s; let p = g_alloc(b + 8, 16); unsafe { std::ptr::copy_nonoverlapping(vm.heap.ptr(r).add(8), p as usize as *mut u8, b as usize); } Ok(p) }
+fn copy_in(vm: &mut Vm, c: &mut Ctx) -> NRes {
+    let r = arr(vm, c, 1)?;
+    let (n, s) = alen(vm, r);
+    let (p, mode) = (c.cpu.x[2], c.cpu.x[3] as u32);
+    let b = (n as usize) << s;
+    if mode != 2 {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        {
+            let Some(input) = read_native_buffer(p, b) else {
+                return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Inaccessible JNI array buffer".into());
+            };
+            unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), vm.heap.ptr(r).add(8), b); }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, vm.heap.ptr(r).add(8), b); }
+    }
+    if mode != 1 { g_free(p); }
+    Ok(0)
+}
 /// A small array that native code got with GetPrimitiveArrayCritical and has given back. In Android that is the array itself and no copy, and there are
 /// libraries that write their answer into it after giving it back (xz-java in SDL ports). What they write until they return or call Java still arrives.
 pub struct Late { pub array: Ref, at: u64, was: Box<[u8]> }
@@ -189,6 +341,11 @@ fn released(vm: &mut Vm, c: &mut Ctx) -> NRes {
     let (n, s) = alen(vm, r);
     let (at, mode, b) = (c.cpu.x[2], c.cpu.x[3] as u32, (n as usize) << s);
     if mode != 0 || b == 0 || b > LATE.0 { return copy_in(vm, c); }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    let Some(was): Option<Box<[u8]>> = read_native_buffer(at, b).map(Vec::into_boxed_slice) else {
+        return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Inaccessible JNI critical array buffer".into());
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
     let was: Box<[u8]> = unsafe { std::slice::from_raw_parts(at as usize as *const u8, b) }.into();
     unsafe { std::ptr::copy_nonoverlapping(was.as_ptr(), vm.heap.ptr(r).add(8), b); }
     if c.late.len() == LATE.1 { let l = c.late.remove(0); arrive(vm, l); }
@@ -197,6 +354,11 @@ fn released(vm: &mut Vm, c: &mut Ctx) -> NRes {
 }
 /// Only the bytes that changed: somebody else may have written the others meanwhile.
 fn arrive(vm: &mut Vm, l: Late) {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    // The native owner may already have freed or protected this buffer; do not
+    // dereference it or pass an untrusted address back to the allocator.
+    let Some(now) = read_native_buffer(l.at, l.was.len()) else { return; };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
     let now = unsafe { std::slice::from_raw_parts(l.at as usize as *const u8, l.was.len()) };
     let to = unsafe { vm.heap.ptr(l.array).add(8) };
     if *now != *l.was { for (i, (x, y)) in now.iter().zip(l.was.iter()).enumerate() { if x != y { unsafe { *to.add(i) = *x; } } } }
@@ -209,7 +371,26 @@ fn region(vm: &mut Vm, c: &mut Ctx, set: bool) -> NRes {
     let (n, s) = alen(vm, r);
     let (o, k, p) = (c.cpu.x[2] as i32, c.cpu.x[3] as i32, c.cpu.x[4]);
     if o < 0 || k < 0 || o as i64 + k as i64 > n as i64 { return raise(vm, c, "Ljava/lang/ArrayIndexOutOfBoundsException;", format!("offset={o} length={k} src.length={n}")); }
-    unsafe { let q = vm.heap.ptr(r).add(8 + ((o as usize) << s)); let b = (k as usize) << s; if set { std::ptr::copy_nonoverlapping(p as usize as *const u8, q, b); } else { std::ptr::copy_nonoverlapping(q, p as usize as *mut u8, b); } }
+    let q = unsafe { vm.heap.ptr(r).add(8 + ((o as usize) << s)) };
+    let b = (k as usize) << s;
+    if b == 0 { return Ok(0); }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        let ok = if set {
+            if let Some(input) = super::trap::read_bytes(p, b) {
+                unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), q, b); }
+                true
+            } else { false }
+        } else {
+            super::trap::write_bytes(p, unsafe { std::slice::from_raw_parts(q, b) })
+        };
+        if !ok { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Inaccessible JNI array region buffer".into()); }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    unsafe {
+        if set { std::ptr::copy_nonoverlapping(p as usize as *const u8, q, b); }
+        else { std::ptr::copy_nonoverlapping(q, p as usize as *mut u8, b); }
+    }
     Ok(0)
 }
 /// Modified UTF-8 of a string.
@@ -218,15 +399,31 @@ fn mutf8(vm: &Vm, s: Ref) -> Vec<u8> {
     for u in vm.str_to16(s) { let u = u as u32; if u != 0 && u < 0x80 { o.push(u as u8); } else if u < 0x800 { o.push(0xc0 | (u >> 6) as u8); o.push(0x80 | (u & 63) as u8); } else { o.push(0xe0 | (u >> 12) as u8); o.push(0x80 | (u >> 6 & 63) as u8); o.push(0x80 | (u & 63) as u8); } }
     o
 }
-fn env_out(vm: &mut Vm, c: &mut Ctx, p: u64) { let e = env(vm, c); if p != 0 { w64(p, e); } }
+fn env_out(vm: &mut Vm, c: &mut Ctx, p: u64) -> Result<(), Trap> {
+    if p == 0 { return Ok(()); }
+    let e = env(vm, c);
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    if !write_native_buffer(p, &e.to_le_bytes()) {
+        return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Unwritable JNI environment output".into()));
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    w64(p, e);
+    Ok(())
+}
 
 /// Give a thread made by native code its java.lang.Thread.
 fn attach_java(vm: &mut Vm, c: &mut Ctx, daemon: bool) -> NRes {
     let t = vm.t();
     let out = c.cpu.x[1];
-    if t.peer != 0 { env_out(vm, c, out); return Ok(0); }
+    if t.peer != 0 { env_out(vm, c, out)?; return Ok(0); }
     let a = c.cpu.x[2];
-    env_out(vm, c, out);
+    env_out(vm, c, out)?;
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    let name = match read_attach_name(a) {
+        Some(name) => name,
+        None => return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI thread attachment arguments".into()),
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
     let name = if a != 0 && r64(a + 8) != 0 { unsafe { cstr(r64(a + 8)) } } else { String::new() };
     java_thread(vm, c, name, daemon, 0, |vm, _| { vm.ctx().unwrap().cpu.w(0, 0); Ok(0) })
 }
@@ -252,11 +449,30 @@ pub fn functions(r: &mut dyn Table) {
     r.f("AttachCurrentThread", |vm, c| attach_java(vm, c, false));
     r.f("AttachCurrentThreadAsDaemon", |vm, c| attach_java(vm, c, true));
     r.f("DetachCurrentThread", |_, _| Ok(0));
-    r.f("GetEnv", |vm, c| { if vm.t().peer == 0 { if x!(c, 1) != 0 { w64(x!(c, 1), 0); } return Ok(-2i64 as u64); } let p = x!(c, 1); env_out(vm, c, p); Ok(0) });
+    r.f("GetEnv", |vm, c| {
+        if vm.t().peer == 0 {
+            if x!(c, 1) != 0 && !write_native_u64(x!(c, 1), 0) {
+                return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unwritable JNI environment output".into());
+            }
+            return Ok(-2i64 as u64);
+        }
+        if let Err(e) = env_out(vm, c, x!(c, 1)) { return Err(e); }
+        Ok(0)
+    });
     r.f("GetVersion", |_, _| Ok(0x10006));
-    r.f("GetJavaVM", |vm, c| { w64(x!(c, 1), vm.proc().jvm); Ok(0) });
+    r.f("GetJavaVM", |vm, c| {
+        let p = x!(c, 1);
+        let jvm = vm.proc().jvm;
+        if !write_native_u64(p, jvm) {
+            return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unwritable JNI JavaVM output".into());
+        }
+        Ok(0)
+    });
     r.f("DefineClass", |vm, c| raise(vm, c, "Ljava/lang/UnsupportedOperationException;", "DefineClass".into()));
     r.f("FindClass", |vm, c| {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let Some(n) = guest_string(x!(c, 1)) else { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI class name".into()); };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
         let n = unsafe { cstr(x!(c, 1)) };
         let d = if n.starts_with('[') { n.clone() } else { format!("L{n};") };
         let mut l = loader_here(vm, c);
@@ -279,7 +495,13 @@ pub fn functions(r: &mut dyn Table) {
         let k = cls(vm, c, x!(c, 1))?;
         let th = vm.t();
         vm.ensure_init(th, k)?;
-        let s = if x!(c, 2) == 0 { 0 } else { let s = unsafe { cstr(x!(c, 2)) }; vm.str_new(&s) };
+        let s = if x!(c, 2) == 0 { 0 } else {
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            let Some(s) = guest_string(x!(c, 2)) else { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI exception message".into()); };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+            let s = unsafe { cstr(x!(c, 2)) };
+            vm.str_new(&s)
+        };
         let o = vm.heap.new_obj(k);
         let done: ContFn = |vm, st, r| { let c = vm.ctx().unwrap(); c.exc = match r { Ok(_) => st[0], Err(e) => e }; c.cpu.w(0, 0); Ok(0) };
         let t = match vm.find_method_sig(k, Vm::sig_of("<init>", "(Ljava/lang/String;)V")) { Some(m) => Trap::call(m, &[o, s]), None => { let m = vm.method(k, "<init>", "()V"); Trap::call(m, &[o]) } };
@@ -290,7 +512,14 @@ pub fn functions(r: &mut dyn Table) {
     r.f("ExceptionClear", |_, c| { c.exc = 0; Ok(0) });
     // (Android writes it down and leaves it: whoever returns to Java afterwards throws it there)
     r.f("ExceptionDescribe", |vm, c| { if c.exc != 0 { let s = vm.describe(c.exc); vm.log(5, "jni", &s); } Ok(0) });
-    r.f("FatalError", |vm, c| { let s = unsafe { cstr(x!(c, 1)) }; vm.log(7, "jni", &s); Err(Trap::New("Ljava/lang/InternalError;", format!("JNI FatalError: {s}"))) });
+    r.f("FatalError", |vm, c| {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let Some(s) = guest_string(x!(c, 1)) else { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI fatal-error message".into()); };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let s = unsafe { cstr(x!(c, 1)) };
+        vm.log(7, "jni", &s);
+        Err(Trap::New("Ljava/lang/InternalError;", format!("JNI FatalError: {s}")))
+    });
     r.f("PushLocalFrame", |_, c| { let n = c.locals.len() as u32; c.marks.push(n); Ok(0) });
     r.f("PopLocalFrame", |vm, c| { let r = deref(vm, c, x!(c, 1)); if let Some(n) = c.marks.pop() { c.locals.truncate(n as usize); } Ok(local(c, r)) });
     r.f("NewGlobalRef", |vm, c| { let r = deref(vm, c, x!(c, 1)); Ok(global(vm, r)) });
@@ -315,7 +544,7 @@ pub fn functions(r: &mut dyn Table) {
         let th = vm.t();
         vm.ensure_init(th, k)?;
         let m = mid_of(c.cpu.x[2])?;
-        let mut a = args(vm, c, m, mode, 3);
+        let mut a = args(vm, c, m, mode, 3)?;
         if k == vm.k.string {
             // strings come out of the factory
             let m = crate::natives::lang::string_factory(vm, m);
@@ -374,24 +603,90 @@ pub fn functions(r: &mut dyn Table) {
     r.f("GetObjectArrayElement", |vm, c| { let a = arr(vm, c, 1)?; let i = x!(c, 2) as i32; let n = vm.heap.len(a); if i < 0 || i as u32 >= n { return raise(vm, c, "Ljava/lang/ArrayIndexOutOfBoundsException;", format!("length={n}; index={i}")); } let v = vm.heap.aget(a, i as u32); Ok(local(c, v)) });
     r.f("SetObjectArrayElement", |vm, c| { let a = arr(vm, c, 1)?; let i = x!(c, 2) as i32; let n = vm.heap.len(a); if i < 0 || i as u32 >= n { return raise(vm, c, "Ljava/lang/ArrayIndexOutOfBoundsException;", format!("length={n}; index={i}")); } let v = deref(vm, c, x!(c, 3)); vm.heap.aset(a, i as u32, v); Ok(0) });
 
-    r.f("NewString", |vm, c| { let u = unsafe { std::slice::from_raw_parts(if x!(c, 2) == 0 { 2 } else { x!(c, 1) as usize } as *const u16, x!(c, 2) as usize) }.to_vec(); let s = vm.str_utf16(&u); Ok(local(c, s)) });
-    r.f("NewStringUTF", |vm, c| { let p = x!(c, 1); if p == 0 { return Ok(0); } let b = unsafe { std::ffi::CStr::from_ptr(p as usize as *const _) }.to_bytes().to_vec(); let s = vm.str_mutf8(&b); Ok(local(c, s)) });
+    r.f("NewString", |vm, c| {
+        let (p, n) = (x!(c, 1), x!(c, 2));
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let Some(u) = super::trap::read_utf16(p, n as u32 as usize)
+            else { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable or oversized JNI UTF-16 string".into()); };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let u = unsafe { std::slice::from_raw_parts(if n == 0 { 2 } else { p as usize } as *const u16, n as usize) }.to_vec();
+        let s = vm.str_utf16(&u);
+        Ok(local(c, s))
+    });
+    r.f("NewStringUTF", |vm, c| {
+        let p = x!(c, 1);
+        if p == 0 { return Ok(0); }
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let Some(b) = super::trap::string_bytes(p, 16 << 20)
+            else { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable or unterminated JNI string".into()); };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let b = unsafe { std::ffi::CStr::from_ptr(p as usize as *const _) }.to_bytes().to_vec();
+        let s = vm.str_mutf8(&b);
+        Ok(local(c, s))
+    });
     r.f("GetStringLength", |vm, c| { let s = arr(vm, c, 1)?; Ok(vm.str_len(s) as u64) });
     r.f("GetStringUTFLength", |vm, c| { let s = arr(vm, c, 1)?; Ok(mutf8(vm, s).len() as u64) });
-    fn chars(vm: &mut Vm, c: &mut Ctx) -> NRes { let s = arr(vm, c, 1)?; let u = vm.str_to16(s); let p = g_alloc(u.len() as u64 * 2 + 2, 16); unsafe { std::ptr::copy_nonoverlapping(u.as_ptr(), p as usize as *mut u16, u.len()); *(p as usize as *mut u16).add(u.len()) = 0; } if c.cpu.x[2] != 0 { unsafe { *(c.cpu.x[2] as usize as *mut u8) = 1; } } Ok(p) }
+    fn chars(vm: &mut Vm, c: &mut Ctx) -> NRes { let s = arr(vm, c, 1)?; copied_flag(c.cpu.x[2])?; let u = vm.str_to16(s); let p = g_alloc(u.len() as u64 * 2 + 2, 16); unsafe { std::ptr::copy_nonoverlapping(u.as_ptr(), p as usize as *mut u16, u.len()); *(p as usize as *mut u16).add(u.len()) = 0; } Ok(p) }
     r.f("GetStringChars", chars);
     r.f("GetStringCritical", chars);
     r.f("ReleaseStringChars", |_, c| { g_free(x!(c, 2)); Ok(0) });
     r.f("ReleaseStringCritical", |_, c| { g_free(x!(c, 2)); Ok(0) });
-    r.f("GetStringUTFChars", |vm, c| { let s = deref(vm, c, x!(c, 1)); if s == 0 { return Ok(0); } let b = mutf8(vm, s); let p = g_alloc(b.len() as u64 + 1, 16); unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), p as usize as *mut u8, b.len()); *(p as usize as *mut u8).add(b.len()) = 0; } if x!(c, 2) != 0 { unsafe { *(x!(c, 2) as usize as *mut u8) = 1; } } Ok(p) });
+    r.f("GetStringUTFChars", |vm, c| { let s = deref(vm, c, x!(c, 1)); if s == 0 { return Ok(0); } copied_flag(x!(c, 2))?; let b = mutf8(vm, s); let p = g_alloc(b.len() as u64 + 1, 16); unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), p as usize as *mut u8, b.len()); *(p as usize as *mut u8).add(b.len()) = 0; } Ok(p) });
     r.f("ReleaseStringUTFChars", |_, c| { g_free(x!(c, 2)); Ok(0) });
-    r.f("GetStringRegion", |vm, c| { let s = arr(vm, c, 1)?; let (o, n) = (x!(c, 2) as u32 as usize, x!(c, 3) as u32 as usize); let u = vm.str_to16(s); if o + n > u.len() { return raise(vm, c, "Ljava/lang/StringIndexOutOfBoundsException;", format!("offset={o} length={n} string.length()={}", u.len())); } unsafe { std::ptr::copy_nonoverlapping(u[o..].as_ptr(), x!(c, 4) as usize as *mut u16, n); } Ok(0) });
-    r.f("GetStringUTFRegion", |vm, c| { let s = arr(vm, c, 1)?; let (o, n) = (x!(c, 2) as u32 as usize, x!(c, 3) as u32 as usize); let u = vm.str_to16(s); if o + n > u.len() { return raise(vm, c, "Ljava/lang/StringIndexOutOfBoundsException;", format!("offset={o} length={n} string.length()={}", u.len())); } if x!(c, 4) == 0 && n == 0 { return Ok(0); } let t = vm.str_utf16(&u[o..o + n]); let b = mutf8(vm, t); unsafe { let p = x!(c, 4) as usize as *mut u8; std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()); *p.add(b.len()) = 0; } Ok(0) });
+    r.f("GetStringRegion", |vm, c| {
+        let s = arr(vm, c, 1)?;
+        let (o, n, p) = (x!(c, 2) as u32 as usize, x!(c, 3) as u32 as usize, x!(c, 4));
+        let u = vm.str_to16(s);
+        let Some(part) = u.get(o..o.saturating_add(n)) else {
+            return raise(vm, c, "Ljava/lang/StringIndexOutOfBoundsException;", format!("offset={o} length={n} string.length()={}", u.len()));
+        };
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        if !super::trap::write_bytes(p, unsafe { std::slice::from_raw_parts(part.as_ptr().cast(), part.len() * 2) }) {
+            return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unwritable JNI UTF-16 destination".into());
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p as usize as *mut u16, n); }
+        Ok(0)
+    });
+    r.f("GetStringUTFRegion", |vm, c| {
+        let s = arr(vm, c, 1)?;
+        let (o, n, p) = (x!(c, 2) as u32 as usize, x!(c, 3) as u32 as usize, x!(c, 4));
+        let u = vm.str_to16(s);
+        let Some(part) = u.get(o..o.saturating_add(n)) else {
+            return raise(vm, c, "Ljava/lang/StringIndexOutOfBoundsException;", format!("offset={o} length={n} string.length()={}", u.len()));
+        };
+        if p == 0 && n == 0 { return Ok(0); }
+        let t = vm.str_utf16(part);
+        let mut b = mutf8(vm, t);
+        b.push(0);
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        if !super::trap::write_bytes(p, &b) {
+            return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unwritable JNI modified UTF-8 destination".into());
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), p as usize as *mut u8, b.len()); }
+        Ok(0)
+    });
 
     r.f("RegisterNatives", |vm, c| {
         let k = cls(vm, c, x!(c, 1))?;
-        for i in 0..x!(c, 3) as u32 as u64 {
-            let e = x!(c, 2) + i * 24;
+        let count = x!(c, 3) as u32 as usize;
+        if count > 65536 { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Too many JNI native registrations".into()); }
+        for i in 0..count {
+            let e = match x!(c, 2).checked_add((i as u64).checked_mul(24).unwrap_or(u64::MAX)) {
+                Some(e) => e,
+                None => return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Invalid JNI native table".into()),
+            };
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            let (n, s, f) = {
+                let Some(row) = read_native_buffer(e, 24) else { return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI native table".into()); };
+                let ptr = |at: usize| u64::from_le_bytes(row[at..at + 8].try_into().unwrap());
+                let (Some(n), Some(s)) = (guest_string(ptr(0)), guest_string(ptr(8))) else {
+                    return raise(vm, c, "Ljava/lang/IllegalArgumentException;", "Unreadable JNI native name or signature".into());
+                };
+                (n, s, ptr(16))
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
             let (n, s, f) = unsafe { (cstr(r64(e)), cstr(r64(e + 8)), r64(e + 16)) };
             let s = s.strip_prefix('!').unwrap_or(&s).to_string();
             match vm.find_method_sig(k, Vm::sig_of(&n, &s)) {
@@ -419,17 +714,40 @@ pub fn functions(r: &mut dyn Table) {
 // ---- from Java to native ----
 fn mangle(s: &[u8], o: &mut String) { let t = String::from_utf8_lossy(s); for ch in t.encode_utf16() { match ch as u8 as char { _ if ch > 127 => o.push_str(&format!("_0{ch:04x}")), '/' => o.push('_'), '_' => o.push_str("_1"), ';' => o.push_str("_2"), '[' => o.push_str("_3"), c if c.is_ascii_alphanumeric() => o.push(c), _ => o.push_str(&format!("_0{ch:04x}")) } } }
 /// Where the dynamic section of a loaded library is, and what it says
+fn r16(p: u64) -> u16 {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::trap::read_bytes(p, 2).map_or(0, |b| u16::from_le_bytes(b.try_into().unwrap())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { (p as usize as *const u16).read_unaligned() } }
+}
 fn section(base: u64) -> u64 {
-    let (ph, n) = (base + r64(base + 32), unsafe { ((base + 56) as usize as *const u16).read_unaligned() } as u64);
-    (0..n).map(|i| ph + i * 56).filter(|p| r32(*p) == 2).last().map_or(0, |p| base + r64(p + 16))
+    let (Some(phoff_at), Some(count_at)) = (base.checked_add(32), base.checked_add(56)) else { return 0; };
+    let (Some(ph), n) = (base.checked_add(r64(phoff_at)), r16(count_at) as u64) else { return 0; };
+    let mut found = 0;
+    for i in 0..n {
+        let Some(p) = i.checked_mul(56).and_then(|o| ph.checked_add(o)) else { return 0; };
+        if r32(p) == 2 {
+            let Some(off) = p.checked_add(16).map(r64).and_then(|off| base.checked_add(off)) else { return 0; };
+            found = off;
+        }
+    }
+    found
 }
 fn dynamic(base: u64) -> impl Iterator<Item = (u64, u64)> {
     let at = section(base);
-    (0..).map(move |i| if at == 0 { (0, 0) } else { (r64(at + i * 16), r64(at + i * 16 + 8)) }).take_while(|x| x.0 != 0)
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    let limit = 65536u64;
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    let limit = u64::MAX;
+    (0u64..limit).map(move |i| {
+        let Some(p) = i.checked_mul(16).and_then(|o| at.checked_add(o)) else { return (0, 0); };
+        let Some(v) = p.checked_add(8) else { return (0, 0); };
+        (r64(p), r64(v))
+    }).take_while(|x| x.0 != 0)
 }
 /// This library, and those of the app that it needs, and those that these need
 fn needed(vm: &mut Vm, base: u64) -> Vec<u64> {
-    let names = |b: u64, tag: u64| -> Vec<String> { let s = dynamic(b).find(|x| x.0 == 5).map_or(0, |x| x.1); dynamic(b).filter(|x| x.0 == tag).map(|x| unsafe { cstr(b + s + x.1) }).collect() };
+    let names = |b: u64, tag: u64| -> Vec<String> { let s = dynamic(b).find(|x| x.0 == 5).map_or(0, |x| x.1); dynamic(b).filter(|x| x.0 == tag).filter_map(|x| native_symbol_string(b.checked_add(s)?.checked_add(x.1)?)).collect() };
     // somebody may look at such a file without loading it: then its dynamic section is not where it says
     let maps = &vm.proc().maps;
     let loaded = |b: u64, f: &str| { let d = section(b); let mine = |k: i32| maps.iter().any(|m| m.2 == f && m.4 & k != 0 && (k == 4 && m.0 >= b || m.0 <= d && d < m.1)); mine(1) && mine(4) };
@@ -441,10 +759,9 @@ fn needed(vm: &mut Vm, base: u64) -> Vec<u64> {
 }
 /// Find a symbol in a loaded library by reading its dynamic section.
 pub fn lookup(base: u64, name: &str) -> Option<u64> {
-    let r16 = |p: u64| unsafe { (p as usize as *const u16).read_unaligned() };
     let (mut sym, mut strs, mut gnu, mut sysv) = (0, 0, 0, 0);
     for (t, v) in dynamic(base) { match t { 5 => strs = base + v, 6 => sym = base + v, 0x6fff_fef5 => gnu = base + v, 4 => sysv = base + v, _ => {} } }
-    let eq = |i: u64| -> Option<u64> { let e = sym + i * 24; if r16(e + 6) == 0 { return None; } let mut q = strs + r32(e) as u64; for b in name.bytes().chain(std::iter::once(0)) { if unsafe { *(q as usize as *const u8) } != b { return None; } q += 1; } Some(base + r64(e + 8)) };
+    let eq = |i: u64| -> Option<u64> { let e = sym.checked_add(i.checked_mul(24)?)?; if r16(e + 6) == 0 { return None; } let q = strs.checked_add(r32(e) as u64)?; if native_symbol_string(q).as_deref()? != name { return None; } base.checked_add(r64(e + 8)) };
     if gnu != 0 {
         let h = name.bytes().fold(5381u32, |h, c| h.wrapping_mul(33).wrapping_add(c as u32));
         let (nb, off, bl, sh) = (r32(gnu), r32(gnu + 4), r32(gnu + 8), r32(gnu + 12) & 31);
@@ -456,7 +773,10 @@ pub fn lookup(base: u64, name: &str) -> Option<u64> {
         let ch = bk + nb as u64 * 4;
         let mut i = r32(bk + (h % nb) as u64 * 4);
         if i < off { return None; }
-        loop { let x = r32(ch + (i - off) as u64 * 4); if x | 1 == h | 1 { if let Some(a) = eq(i as u64) { return Some(a); } } if x & 1 != 0 { return None; } i += 1; }
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))] let limit = 1_000_000u64;
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] let limit = u64::MAX;
+        for _ in 0..limit { let x = r32(ch.checked_add((i - off) as u64 * 4)?); if x | 1 == h | 1 { if let Some(a) = eq(i as u64) { return Some(a); } } if x & 1 != 0 { return None; } i = i.checked_add(1)?; }
+        return None;
     }
     if sysv != 0 {
         let mut h = 0u32;
@@ -464,7 +784,9 @@ pub fn lookup(base: u64, name: &str) -> Option<u64> {
         let nb = r32(sysv);
         if nb == 0 { return None; }
         let mut i = r32(sysv + 8 + (h % nb) as u64 * 4);
-        while i != 0 { if let Some(a) = eq(i as u64) { return Some(a); } i = r32(sysv + 8 + nb as u64 * 4 + i as u64 * 4); }
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))] let limit = 1_000_000u64;
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] let limit = u64::MAX;
+        for _ in 0..limit { if i == 0 { return None; } if let Some(a) = eq(i as u64) { return Some(a); } let at = sysv.checked_add(8 + nb as u64 * 4 + i as u64 * 4)?; i = r32(at); }
     }
     None
 }

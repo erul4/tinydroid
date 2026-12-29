@@ -122,7 +122,15 @@ pub fn install(vm: &mut Vm) {
         let plain = holders::ON != Some(true);
         #[cfg(not(feature = "trace"))]
         let plain = true;
-        if plain { let mut v: Vec<Option<Leaf>> = vec![None; n]; for (n, f) in SHORT { v[id(n).unwrap() as usize] = Some(*f); } LEAVES = Box::leak(v.into_boxed_slice()); }
+        if plain {
+            let mut v: Vec<Option<Leaf>> = vec![None; n];
+            for (name, f) in SHORT {
+                #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+                if matches!(*name, "memcpy" | "memmove" | "memset" | "memcmp" | "memchr" | "strlen" | "strcmp" | "strncmp" | "strchr") { continue; }
+                v[id(name).unwrap() as usize] = Some(*f);
+            }
+            LEAVES = Box::leak(v.into_boxed_slice());
+        }
     }
     // one page of entry points, usable as function pointers
     let p = mmap(vm, 0, (n as u64 * 8 + 8 + 4095) & !4095, 3, 0x22, -1, 0).unwrap();
@@ -195,7 +203,14 @@ pub mod holders {
         if !*ON.get_or_insert_with(|| std::env::var("TINYDROID_NATIVE").is_ok()) { return; }
         WHO = [c.cpu.x[30], 0, 0, 0, 0, 0];
         let mut fp = c.cpu.x[29];
-        for i in 1..6 { if fp < 4096 || fp & 7 != 0 || fp < c.cpu.sp || fp > c.cpu.sp + (1 << 20) { break; } WHO[i] = *((fp + 8) as usize as *const u64); fp = *(fp as usize as *const u64); }
+        let limit = c.cpu.sp.checked_add(1 << 20).unwrap_or(u64::MAX);
+        for i in 1..6 {
+            if fp < 4096 || fp & 7 != 0 || fp < c.cpu.sp || fp > limit { break; }
+            #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+            { let Some(bytes) = super::super::trap::read_bytes(fp, 16) else { break; }; fp = u64::from_le_bytes(bytes[..8].try_into().unwrap()); WHO[i] = u64::from_le_bytes(bytes[8..].try_into().unwrap()); }
+            #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+            { WHO[i] = *((fp + 8) as usize as *const u64); fp = *(fp as usize as *const u64); }
+        }
     } }
     /// Where native code spends its instructions, sampled every few thousand of them.
     pub static mut PCS: Option<HashMap<(u32, u64), u32>> = None;
@@ -324,12 +339,57 @@ pub fn g_free(u: u64) {
 fn b<'a>(p: u64, n: u64) -> &'a [u8] { if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p as usize as *const u8, n as usize) } } }
 fn len(p: u64) -> u64 { unsafe { std::ffi::CStr::from_ptr(p as usize as *const _).to_bytes().len() as u64 } }
 fn null(c: &Ctx, p: u64) -> Result<(), Trap> { if p < 4096 { Err(Trap::New("Ljava/lang/InternalError;", format!("SIGSEGV at 0x{p:x} in libc, called from 0x{:x}", c.cpu.x[30]))) } else { Ok(()) } }
+#[doc(hidden)]
+pub fn native_byte(p: u64) -> Result<u8, Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::read_native_buffer(p, 1).and_then(|v| v.first().copied()).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native byte pointer".into())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Ok(unsafe { *(p as usize as *const u8) }) }
+}
+#[doc(hidden)]
+pub fn native_range(p: u64, n: u64) -> Result<Vec<u8>, Trap> {
+    let n = usize::try_from(n).map_err(|_| Trap::New("Ljava/lang/IllegalArgumentException;", "Native buffer length overflow".into()))?;
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { if n > 64 << 20 { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Native buffer exceeds HLE limit".into())); } super::jni::read_native_buffer(p, n).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native buffer".into())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Ok(unsafe { std::slice::from_raw_parts(p as usize as *const u8, n) }.to_vec()) }
+}
+#[doc(hidden)]
+pub fn native_write(p: u64, bytes: &[u8]) -> Result<(), Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { if super::jni::write_native_buffer(p, bytes) { Ok(()) } else { Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native output buffer".into())) } }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { unsafe { std::ptr::copy(bytes.as_ptr(), p as usize as *mut u8, bytes.len()); } Ok(()) }
+}
+#[doc(hidden)]
+pub fn native_string(p: u64) -> Result<String, Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::read_native_string(p).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native string pointer".into())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Ok(unsafe { cstr(p) }) }
+}
+#[doc(hidden)]
+pub fn put_property(p: u64, s: &str, max: usize) -> Result<u64, Trap> {
+    let n = s.len().min(max.saturating_sub(1));
+    let mut bytes = Vec::with_capacity(n + 1);
+    bytes.extend_from_slice(&s.as_bytes()[..n]); bytes.push(0);
+    native_write(p, &bytes)?;
+    Ok(n as u64)
+}
+fn native_string_len(p: u64, limit: u64) -> Result<u64, Trap> {
+    for i in 0..limit {
+        if native_byte(p.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)? == 0 { return Ok(i); }
+    }
+    Ok(limit)
+}
 /// Name service: numbers are read here, names are asked from the host, which knows IPv4 only. `o`: where the arguments of getaddrinfo begin.
 fn named_hosts(vm: &mut Vm, c: &mut Ctx, o: usize) -> NRes {
     const UNSPEC: u32 = 0; const INET: u32 = 2; const INET6: u32 = 10;
-    let (h, s) = unsafe { (cstr(c.cpu.x[o]), cstr(c.cpu.x[o + 1])) };
-    let hints = c.cpu.x[o + 2];
-    let at = |o: u64| if hints == 0 { 0 } else { unsafe { *((hints + o) as usize as *const u32) } };
+    let (hp, sp, hints) = (c.cpu.x[o], c.cpu.x[o + 1], c.cpu.x[o + 2]);
+    let h = if hp == 0 { String::new() } else { native_string(hp)? };
+    let s = if sp == 0 { String::new() } else { native_string(sp)? };
+    let hint_bytes = if hints == 0 { vec![0; 16] } else { native_range(hints, 16)? };
+    let at = |offset: usize| u32::from_le_bytes(hint_bytes[offset..offset + 4].try_into().unwrap());
     let (flags, fam, ty, proto) = (at(0), at(4), at(8), at(12));
     if h.is_empty() && s.is_empty() { return Ok(8); } // EAI_NONAME
     if ![UNSPEC, INET, INET6].contains(&fam) { return Ok(5); } // EAI_FAMILY
@@ -371,23 +431,54 @@ fn named_hosts(vm: &mut Vm, c: &mut Ctx, o: usize) -> NRes {
         }
         next = p;
     }
-    unsafe { *(c.cpu.x[o + 3] as usize as *mut u64) = next; }
+    native_write(c.cpu.x[o + 3], &next.to_le_bytes())?;
     Ok(0)
 }
 fn libc(r: &mut dyn Table) {
     macro_rules! x { ($c:ident, $i:expr) => { $c.cpu.x[$i] } }
-    r.f("memcpy", |_, c| { let (d, s, n) = (x!(c, 0), x!(c, 1), x!(c, 2)); if n != 0 { null(c, d)?; null(c, s)?; if n >= 256 && ghost::copy(d as usize, s as usize, n as usize) { return Ok(d); } unsafe { std::ptr::copy(s as usize as *const u8, d as usize as *mut u8, n as usize); } } Ok(d) });
-    r.f("memmove", |_, c| { let (d, s, n) = (x!(c, 0), x!(c, 1), x!(c, 2)); if n != 0 { null(c, d)?; null(c, s)?; if n >= 256 && ghost::copy(d as usize, s as usize, n as usize) { return Ok(d); } unsafe { std::ptr::copy(s as usize as *const u8, d as usize as *mut u8, n as usize); } } Ok(d) });
-    r.f("memset", |vm, c| { let (d, v, n) = (x!(c, 0), x!(c, 1), x!(c, 2)); if n != 0 { null(c, d)?; if v as u8 == 0 && n >= 1 << 16 { return Ok(clear(vm, d, n)); } unsafe { std::ptr::write_bytes(d as usize as *mut u8, v as u8, n as usize); } } Ok(d) });
+    r.f("memcpy", |_, c| {
+        let (d, s, n) = (x!(c, 0), x!(c, 1), x!(c, 2));
+        if n == 0 { return Ok(d); }
+        null(c, d)?; null(c, s)?;
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { let bytes = native_range(s, n)?; native_write(d, &bytes)?; Ok(d) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { if n >= 256 && ghost::copy(d as usize, s as usize, n as usize) { return Ok(d); } unsafe { std::ptr::copy(s as usize as *const u8, d as usize as *mut u8, n as usize); } Ok(d) }
+    });
+    r.f("memmove", |_, c| {
+        let (d, s, n) = (x!(c, 0), x!(c, 1), x!(c, 2));
+        if n == 0 { return Ok(d); }
+        null(c, d)?; null(c, s)?;
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { let bytes = native_range(s, n)?; native_write(d, &bytes)?; Ok(d) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { if n >= 256 && ghost::copy(d as usize, s as usize, n as usize) { return Ok(d); } unsafe { std::ptr::copy(s as usize as *const u8, d as usize as *mut u8, n as usize); } Ok(d) }
+    });
+    r.f("memset", |vm, c| {
+        let (d, v, n) = (x!(c, 0), x!(c, 1), x!(c, 2));
+        if n == 0 { return Ok(d); }
+        null(c, d)?;
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { let n = usize::try_from(n).map_err(|_| Trap::New("Ljava/lang/IllegalArgumentException;", "Native buffer length overflow".into()))?; if n > 64 << 20 { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Native buffer exceeds HLE limit".into())); } native_write(d, &vec![v as u8; n])?; Ok(d) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { if v as u8 == 0 && n >= 1 << 16 { return Ok(clear(vm, d, n)); } unsafe { std::ptr::write_bytes(d as usize as *mut u8, v as u8, n as usize); } Ok(d) }
+    });
     fn ord(o: std::cmp::Ordering) -> u64 { o as i8 as i64 as u64 }
-    r.f("memcmp", |_, c| { let n = x!(c, 2); if n == 0 { return Ok(0); } null(c, x!(c, 0))?; null(c, x!(c, 1))?; Ok(ord(b(x!(c, 0), n).cmp(b(x!(c, 1), n)))) });
-    r.f("memchr", |_, c| { let (p, v, n) = (x!(c, 0), x!(c, 1) as u8, x!(c, 2)); if n == 0 { return Ok(0); } null(c, p)?; for i in 0..n { if unsafe { *((p + i) as usize as *const u8) } == v { return Ok(p + i); } } Ok(0) });
-    r.f("strlen", |_, c| { null(c, x!(c, 0))?; Ok(len(x!(c, 0))) });
-    r.f("strnlen", |_, c| { let (p, n) = (x!(c, 0), x!(c, 1)); for i in 0..n { if unsafe { *((p + i) as usize as *const u8) } == 0 { return Ok(i); } } Ok(n) });
-    r.f("strcmp", |_, c| { let (mut p, mut q) = (x!(c, 0), x!(c, 1)); null(c, p)?; null(c, q)?; unsafe { loop { let (s, t) = (*(p as usize as *const u8), *(q as usize as *const u8)); if s != t || s == 0 { return Ok((s as i32 - t as i32) as u32 as u64); } p += 1; q += 1; } } });
-    r.f("strncmp", |_, c| { let (p, q, n) = (x!(c, 0), x!(c, 1), x!(c, 2)); if n != 0 { null(c, p)?; null(c, q)?; } unsafe { for i in 0..n { let (s, t) = (*((p + i) as usize as *const u8), *((q + i) as usize as *const u8)); if s != t || s == 0 { return Ok((s as i32 - t as i32) as u32 as u64); } } } Ok(0) });
-    r.f("strchr", |_, c| { let (mut p, v) = (x!(c, 0), x!(c, 1) as u8); null(c, p)?; unsafe { loop { let s = *(p as usize as *const u8); if s == v { return Ok(p); } if s == 0 { return Ok(0); } p += 1; } } });
-    r.f("strrchr", |_, c| { let (mut p, v) = (x!(c, 0), x!(c, 1) as u8); null(c, p)?; let mut l = 0; unsafe { loop { let s = *(p as usize as *const u8); if s == v { l = p; } if s == 0 { return Ok(l); } p += 1; } } });
+    r.f("memcmp", |_, c| {
+        let n = x!(c, 2); if n == 0 { return Ok(0); }
+        null(c, x!(c, 0))?; null(c, x!(c, 1))?;
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { let a = native_range(x!(c, 0), n)?; let b = native_range(x!(c, 1), n)?; Ok(ord(a.cmp(&b))) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { Ok(ord(b(x!(c, 0), n).cmp(b(x!(c, 1), n)))) }
+    });
+    r.f("memchr", |_, c| { let (p, v, n) = (x!(c, 0), x!(c, 1) as u8, x!(c, 2)); if n == 0 { return Ok(0); } null(c, p)?; for i in 0..n { if native_byte(p.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native range overflow".into()))?)? == v { return Ok(p + i); } } Ok(0) });
+    r.f("strlen", |_, c| { let p = x!(c, 0); null(c, p)?; #[cfg(all(target_arch = "x86_64", target_os = "macos"))] { return native_string_len(p, 1 << 20); } #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] { Ok(len(p)) } });
+    r.f("strnlen", |_, c| { let (p, n) = (x!(c, 0), x!(c, 1)); if n == 0 { return Ok(0); } null(c, p)?; native_string_len(p, n) });
+    r.f("strcmp", |_, c| { let (p, q) = (x!(c, 0), x!(c, 1)); null(c, p)?; null(c, q)?; #[cfg(all(target_arch = "x86_64", target_os = "macos"))] let limit = 1 << 20; #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] let limit = u64::MAX; for i in 0..limit { let s = native_byte(p.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)?; let t = native_byte(q.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)?; if s != t || s == 0 { return Ok((s as i32 - t as i32) as u32 as u64); } } Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Native string exceeds limit".into())) });
+    r.f("strncmp", |_, c| { let (p, q, n) = (x!(c, 0), x!(c, 1), x!(c, 2)); if n == 0 { return Ok(0); } null(c, p)?; null(c, q)?; #[cfg(all(target_arch = "x86_64", target_os = "macos"))] let limit = n.min(1 << 20); #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] let limit = n; for i in 0..limit { let s = native_byte(p.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)?; let t = native_byte(q.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)?; if s != t || s == 0 { return Ok((s as i32 - t as i32) as u32 as u64); } } Ok(0) });
+    r.f("strchr", |_, c| { let (p, v) = (x!(c, 0), x!(c, 1) as u8); null(c, p)?; #[cfg(all(target_arch = "x86_64", target_os = "macos"))] let limit = 1 << 20; #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] let limit = u64::MAX; for i in 0..limit { let s = native_byte(p.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)?; if s == v { return Ok(p + i); } if s == 0 { return Ok(0); } } Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Native string exceeds limit".into())) });
+    r.f("strrchr", |_, c| { let (p, v) = (x!(c, 0), x!(c, 1) as u8); null(c, p)?; let mut last = 0; for i in 0..(1 << 20) { let s = native_byte(p.checked_add(i).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Native string pointer overflow".into()))?)?; if s == v { last = p + i; } if s == 0 { return Ok(last); } } Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Native string exceeds limit".into())) });
     r.f("malloc", |vm, c| { let n = x!(c, 0); vm.proc().allocs += 1; Ok(g_alloc(n, 16)) });
     r.f("free", |_, c| { g_free(x!(c, 0)); Ok(0) });
     r.f("calloc", |_, c| { let n = x!(c, 0).saturating_mul(x!(c, 1)); if n > 1 << 38 { return Ok(0); } if n >= 1 << 16 { return Ok(g_alloc_zeroed(n)); } let p = g_alloc(n, 16); clean(p, n); Ok(p) });
@@ -396,37 +487,53 @@ fn libc(r: &mut dyn Table) {
     r.f("memalign", |_, c| Ok(if x!(c, 0) > WIDE { 0 } else { g_alloc(x!(c, 1), x!(c, 0).next_power_of_two()) }));
     r.f("aligned_alloc", |_, c| Ok(if x!(c, 0).is_power_of_two() { g_alloc(x!(c, 1), x!(c, 0)) } else { 0 }));
     // 22: what was asked for is no alignment, 12: there is no memory
-    r.f("posix_memalign", |_, c| { let al = x!(c, 1); if !al.is_power_of_two() || al < 8 { return Ok(22); } let p = g_alloc(x!(c, 2), al); if p == 0 { return Ok(12); } unsafe { *(x!(c, 0) as usize as *mut u64) = p; } Ok(0) });
+    r.f("posix_memalign", |_, c| { let al = x!(c, 1); if !al.is_power_of_two() || al < 8 { return Ok(22); } let p = g_alloc(x!(c, 2), al); if p == 0 { return Ok(12); } #[cfg(all(target_arch = "x86_64", target_os = "macos"))] if native_write(x!(c, 0), &p.to_le_bytes()).is_err() { g_free(p); return Ok(14); } #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))] unsafe { *(x!(c, 0) as usize as *mut u64) = p; } Ok(0) });
     r.f("valloc", |_, c| Ok(g_alloc(x!(c, 0), 4096)));
     r.f("pvalloc", |_, c| Ok(g_alloc(x!(c, 0).saturating_add(4095) & !4095, 4096)));
     r.f("malloc_usable_size", |_, c| Ok(if x!(c, 0) == 0 { 0 } else { g_size(x!(c, 0)).map_or(0, |s| s.0) }));
-    r.f("mallinfo", |_, c| { let p = x!(c, 8); if p >= 4096 { unsafe { std::ptr::write_bytes(p as usize as *mut u8, 0, 80); } } Ok(p) });
+    r.f("mallinfo", |_, c| { let p = x!(c, 8); if p >= 4096 {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        native_write(p, &[0; 80])?;
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        unsafe { std::ptr::write_bytes(p as usize as *mut u8, 0, 80); }
+    } Ok(p) });
     for n in ["mallopt", "malloc_info", "malloc_iterate", "malloc_disable", "malloc_enable", "malloc_backtrace"] { r.f(n, |_, _| Ok(1)); }
     r.f("android_mallopt", |_, _| Ok(0));
-    r.f("android_set_abort_message", |vm, c| { let s = unsafe { cstr(x!(c, 0)) }; vm.log(6, "native", &format!("abort message: {s}")); Ok(0) });
+    r.f("android_set_abort_message", |vm, c| { let s = native_string(x!(c, 0))?; vm.log(6, "native", &format!("abort message: {s}")); Ok(0) });
     r.f("android_get_device_api_level", |_, _| Ok(30));
     r.f("android_fdsan_exchange_owner_tag", |_, _| Ok(0));
     r.f("android_fdsan_close_with_tag", |vm, c| { let _ = super::proc::close(vm, x!(c, 0) as i32); Ok(0) });
-    r.f("getentropy", |vm, c| { vm.host.random(unsafe { std::slice::from_raw_parts_mut(x!(c, 0) as usize as *mut u8, x!(c, 1) as usize) }); Ok(0) });
+    r.f("getentropy", |vm, c| {
+        let (p, n) = (x!(c, 0), x!(c, 1));
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { if n > 256 { return Ok(u64::MAX); } let mut bytes = vec![0; n as usize]; vm.host.random(&mut bytes); native_write(p, &bytes)?; Ok(0) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { vm.host.random(unsafe { std::slice::from_raw_parts_mut(p as usize as *mut u8, n as usize) }); Ok(0) }
+    });
     r.f("arc4random", |vm, _| { let mut b = [0; 4]; vm.host.random(&mut b); Ok(u32::from_le_bytes(b) as u64) });
     // 2048 is the shadow call stack looking for a hiding place, see mmap
     r.f("arc4random_uniform", |vm, c| { let n = x!(c, 0) as u32; // the place of a shadow call stack that was just mapped: see GUARD
         if std::mem::take(&mut vm.proc().scs) || n < 2 { return Ok(0); } let mut b = [0; 4]; vm.host.random(&mut b); Ok((u32::from_le_bytes(b) % n) as u64) });
-    r.f("arc4random_buf", |vm, c| { vm.host.random(unsafe { std::slice::from_raw_parts_mut(x!(c, 0) as usize as *mut u8, x!(c, 1) as usize) }); Ok(0) });
+    r.f("arc4random_buf", |vm, c| {
+        let (p, n) = (x!(c, 0), x!(c, 1));
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { let n = usize::try_from(n).map_err(|_| Trap::New("Ljava/lang/IllegalArgumentException;", "Random buffer length overflow".into()))?; if n > 64 << 20 { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Random buffer exceeds HLE limit".into())); } let mut bytes = vec![0; n]; vm.host.random(&mut bytes); native_write(p, &bytes)?; Ok(0) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { vm.host.random(unsafe { std::slice::from_raw_parts_mut(p as usize as *mut u8, n as usize) }); Ok(0) }
+    });
     // properties: the pointer of a prop_info is its index plus one, times 128
-    fn put(p: u64, s: &str, max: usize) -> u64 { let n = s.len().min(max - 1); unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), p as usize as *mut u8, n); *((p + n as u64) as usize as *mut u8) = 0; } n as u64 }
-    r.f("__system_property_get", |vm, c| { let k = unsafe { cstr(x!(c, 0)) }; let v = vm.props.iter().find(|p| p.0 == k).map(|p| p.1.clone()).unwrap_or_default(); Ok(put(x!(c, 1), &v, 92)) });
-    r.f("__system_property_find", |vm, c| { let k = unsafe { cstr(x!(c, 0)) }; Ok(vm.props.iter().position(|p| p.0 == k).map_or(0, |i| (i as u64 + 1) * 128)) });
-    r.f("__system_property_read", |vm, c| { let i = (x!(c, 0) / 128).wrapping_sub(1) as usize; let (k, v) = match vm.props.get(i) { Some(p) => p.clone(), None => return Ok(0) }; if x!(c, 1) != 0 { put(x!(c, 1), &k, 32); } Ok(put(x!(c, 2), &v, 92)) });
+    r.f("__system_property_get", |vm, c| { let k = native_string(x!(c, 0))?; let v = vm.props.iter().find(|p| p.0 == k).map(|p| p.1.clone()).unwrap_or_default(); put_property(x!(c, 1), &v, 92) });
+    r.f("__system_property_find", |vm, c| { let k = native_string(x!(c, 0))?; Ok(vm.props.iter().position(|p| p.0 == k).map_or(0, |i| (i as u64 + 1) * 128)) });
+    r.f("__system_property_read", |vm, c| { let i = (x!(c, 0) / 128).wrapping_sub(1) as usize; let (k, v) = match vm.props.get(i) { Some(p) => p.clone(), None => return Ok(0) }; if x!(c, 1) != 0 { put_property(x!(c, 1), &k, 32)?; } put_property(x!(c, 2), &v, 92) });
     r.f("__system_property_read_callback", |vm, c| {
         // tail call: callback(cookie, name, value, serial)
         let i = (x!(c, 0) / 128).wrapping_sub(1) as usize;
         let (k, v) = match vm.props.get(i) { Some(p) => p.clone(), None => return Ok(0) };
         let (f, cookie) = (x!(c, 1), x!(c, 2));
         let b = g_alloc((k.len() + v.len() + 2) as u64, 16);
-        put(b, &k, 4096);
+        put_property(b, &k, 4096)?;
         let q = b + k.len() as u64 + 1;
-        put(q, &v, 4096);
+        put_property(q, &v, 4096)?;
         c.cpu.x[1] = b; c.cpu.x[2] = q; c.cpu.x[3] = 0;
         let lr = c.cpu.x[30];
         // `Ok` sets x0 and jumps to x30, which is the callback itself
@@ -439,8 +546,19 @@ fn libc(r: &mut dyn Table) {
     r.f("getaddrinfo", |vm, c| named_hosts(vm, c, 0));
     // the same for one network, whose number comes first: there is only one
     r.f("android_getaddrinfofornetwork", |vm, c| named_hosts(vm, c, 1));
-    r.f("freeaddrinfo", |_, c| { let mut p = x!(c, 0); while p != 0 { let n = unsafe { *((p + 40) as usize as *const u64) }; g_free(p); p = n; } Ok(0) });
-    r.f("getifaddrs", |_, c| { unsafe { *(x!(c, 0) as usize as *mut u64) = 0; } Ok(0) });
+    r.f("freeaddrinfo", |_, c| {
+        let mut p = x!(c, 0);
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { for _ in 0..4096 { if p == 0 { return Ok(0); } let at = p.checked_add(40).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "addrinfo pointer overflow".into()))?; let bytes = native_range(at, 8)?; let n = u64::from_le_bytes(bytes.try_into().unwrap()); g_free(p); p = n; } return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "addrinfo chain limit exceeded".into())); }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { while p != 0 { let n = unsafe { *((p + 40) as usize as *const u64) }; g_free(p); p = n; } Ok(0) }
+    });
+    r.f("getifaddrs", |_, c| {
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        { native_write(x!(c, 0), &0u64.to_le_bytes())?; Ok(0) }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { unsafe { *(x!(c, 0) as usize as *mut u64) = 0; } Ok(0) }
+    });
     r.f("freeifaddrs", |_, _| Ok(0));
 }
 
@@ -490,23 +608,82 @@ const SHORT: &[(&str, Leaf)] = &[
 ];
 
 /// Variable arguments, from registers or from a va_list.
-pub struct Va { gp: Vec<u64>, gi: usize, fp: Vec<u64>, fi: usize, stack: u64 }
+pub struct Va { gp: Vec<u64>, gi: usize, fp: Vec<u64>, fi: usize, stack: u64, safe: bool, valid: bool }
 impl Va {
     /// After `n` named integer arguments of a variadic function.
-    pub fn regs(c: &Ctx, n: usize) -> Va { Va { gp: c.cpu.x[n..8].to_vec(), gi: 0, fp: (0..8).map(|i| c.cpu.v[i][0]).collect(), fi: 0, stack: c.cpu.sp } }
+    pub fn regs(c: &Ctx, n: usize) -> Va { Va { gp: c.cpu.x[n..8].to_vec(), gi: 0, fp: (0..8).map(|i| c.cpu.v[i][0]).collect(), fi: 0, stack: c.cpu.sp, safe: false, valid: true } }
     pub fn list(p: u64) -> Va {
         let r = |o: u64| unsafe { ((p + o) as usize as *const u64).read_unaligned() };
         let (st, gt, vt) = (r(0), r(8), r(16));
         let w = r(24);
         let (go, vo) = (w as u32 as i32 as i64, (w >> 32) as u32 as i32 as i64);
         let g = |top: u64, off: i64, step: i64| -> Vec<u64> { let mut v = vec![]; let mut o = off; while o < 0 { v.push(unsafe { ((top as i64 + o) as usize as *const u64).read_unaligned() }); o += step; } v };
-        Va { gp: g(gt, go, 8), gi: 0, fp: g(vt, vo, 16), fi: 0, stack: st }
+        Va { gp: g(gt, go, 8), gi: 0, fp: g(vt, vo, 16), fi: 0, stack: st, safe: false, valid: true }
     }
-    pub fn i(&mut self) -> u64 { if self.gi < self.gp.len() { self.gi += 1; self.gp[self.gi - 1] } else { let v = unsafe { (self.stack as usize as *const u64).read_unaligned() }; self.stack += 8; v } }
-    pub fn d(&mut self) -> f64 { f64::from_bits(if self.fi < self.fp.len() { self.fi += 1; self.fp[self.fi - 1] } else { let v = unsafe { (self.stack as usize as *const u64).read_unaligned() }; self.stack += 8; v }) }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    pub fn list_guarded(p: u64) -> Result<Va, Trap> {
+        let h = super::jni::read_native_buffer(p, 32).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list pointer".into()))?;
+        let word = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+        let (st, gt, vt, w) = (word(0), word(8), word(16), word(24));
+        let (mut go, mut vo) = (w as u32 as i32, (w >> 32) as u32 as i32);
+        if !(-64..=0).contains(&go) || go % 8 != 0 || !(-128..=0).contains(&vo) || vo % 16 != 0 {
+            return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list offsets".into()));
+        }
+        let mut gp = Vec::new();
+        while go < 0 {
+            let at = gt.checked_sub((-go) as u64).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list register area".into()))?;
+            gp.push(super::jni::read_native_values(at, 1).and_then(|mut v| v.pop()).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list register area".into()))?);
+            go += 8;
+        }
+        let mut fp = Vec::new();
+        while vo < 0 {
+            let at = vt.checked_sub((-vo) as u64).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list register area".into()))?;
+            fp.push(super::jni::read_native_values(at, 1).and_then(|mut v| v.pop()).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list register area".into()))?);
+            vo += 16;
+        }
+        Ok(Va { gp, gi: 0, fp, fi: 0, stack: st, safe: true, valid: true })
+    }
+    fn stack_word(&mut self) -> u64 {
+        if !self.safe { let v = unsafe { (self.stack as usize as *const u64).read_unaligned() }; self.stack += 8; return v; }
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        {
+            if let (Some(mut v), Some(next)) = (super::jni::read_native_values(self.stack, 1), self.stack.checked_add(8)) {
+                self.stack = next;
+                return v.pop().unwrap();
+            }
+            self.valid = false;
+            0
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        { unreachable!() }
+    }
+    pub fn i(&mut self) -> u64 { if self.gi < self.gp.len() { self.gi += 1; self.gp[self.gi - 1] } else { self.stack_word() } }
+    pub fn d(&mut self) -> f64 { f64::from_bits(if self.fi < self.fp.len() { self.fi += 1; self.fp[self.fi - 1] } else { self.stack_word() }) }
 }
+/// Read one string argument to printf without following an invalid guest pointer.
+#[doc(hidden)]
+pub fn printf_string(p: u64, precision: i64) -> Result<String, Trap> {
+    if p == 0 { return Ok("(null)".into()); }
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        let s = super::jni::read_native_string(p).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native string pointer".into()))?;
+        if precision < 0 { return Ok(s); }
+        let b = s.as_bytes();
+        return Ok(String::from_utf8_lossy(&b[..b.len().min(precision as usize)]).into_owned());
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    {
+        let s = if precision < 0 { unsafe { cstr(p) } } else {
+            let mut v = Vec::new();
+            for k in 0..precision as u64 { let c = unsafe { *((p + k) as usize as *const u8) }; if c == 0 { break; } v.push(c); }
+            String::from_utf8_lossy(&v).into_owned()
+        };
+        Ok(s)
+    }
+}
+
 /// printf, as far as log messages need it.
-pub fn printf(f: &str, a: &mut Va) -> String {
+pub fn printf(f: &str, a: &mut Va) -> Result<String, Trap> {
     let mut o = String::new();
     let b: Vec<char> = f.chars().collect();
     let mut i = 0;
@@ -530,7 +707,7 @@ pub fn printf(f: &str, a: &mut Va) -> String {
             'o' => { let v = a.i(); format!("{:o}", if l > 0 { v } else { v as u32 as u64 }) }
             'p' => format!("0x{:x}", a.i()),
             'c' => ((a.i() as u8) as char).to_string(),
-            's' => { let p = a.i(); let mut s = if p == 0 { "(null)".to_string() } else if prec >= 0 { let mut v = vec![]; for k in 0..prec as u64 { let c = unsafe { *((p + k) as usize as *const u8) }; if c == 0 { break; } v.push(c); } String::from_utf8_lossy(&v).into_owned() } else { unsafe { cstr(p) } }; if s.len() > 8192 { s = s.chars().take(8192).collect(); } s }
+            's' => { let mut s = printf_string(a.i(), prec)?; if s.len() > 8192 { s = s.chars().take(8192).collect(); } s }
             'f' | 'F' => format!("{:.*}", if prec < 0 { 6 } else { prec as usize }, a.d()),
             'g' | 'G' | 'e' | 'E' | 'a' => { let v = a.d(); if b[i] == 'e' || b[i] == 'E' { format!("{:.*e}", if prec < 0 { 6 } else { prec as usize }, v) } else { format!("{v}") } }
             '%' => "%".into(),
@@ -542,7 +719,8 @@ pub fn printf(f: &str, a: &mut Va) -> String {
         let wa = w.abs();
         if n >= wa { o.push_str(&s); } else { let p = (wa - n) as usize; if left || w < 0 { o.push_str(&s); o.extend(std::iter::repeat(' ').take(p)); } else if zero && !s.starts_with("0x") { if let Some(r) = s.strip_prefix('-') { o.push('-'); o.extend(std::iter::repeat('0').take(p)); o.push_str(r); } else { o.extend(std::iter::repeat('0').take(p)); o.push_str(&s); } } else { o.extend(std::iter::repeat(' ').take(p)); o.push_str(&s); } }
     }
-    o
+    if !a.valid { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native va_list argument".into())); }
+    Ok(o)
 }
 pub fn patch_libc(_vm: &mut Vm) {}
 

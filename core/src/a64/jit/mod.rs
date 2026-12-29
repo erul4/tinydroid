@@ -309,7 +309,7 @@ impl Look for Seen<'_> {
     }
     fn odd(&self, pc: u64) -> bool { !self.odd.is_empty() && self.odd.get(&pc).is_some_and(|n| *n >= ALARMS) }
     /// Pages that were read once are there until the translation is done.
-    fn word(&mut self, pc: u64) -> Option<u32> { if pc >> 12 == self.page && pc & 3 == 0 { return Some(unsafe { *(pc as usize as *const u32) }); } let w = trap::word(pc)?; self.page = pc >> 12; Some(w) }
+    fn word(&mut self, pc: u64) -> Option<u32> { if !cfg!(target_os = "macos") && pc >> 12 == self.page && pc & 3 == 0 { return Some(unsafe { *(pc as usize as *const u32) }); } let w = trap::word(pc)?; self.page = pc >> 12; Some(w) }
 }
 
 impl Jit {

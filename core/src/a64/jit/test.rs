@@ -2,9 +2,44 @@
 //! everything has to be the same afterwards. TRIALS and SEED from outside make it longer or other.
 use super::*;
 use std::sync::{Mutex, MutexGuard};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[path = "../../../../host/src/unix/code.rs"]
 mod code;
+#[cfg(target_os = "macos")]
+mod code {
+    use crate::a64::jit;
+    use std::ffi::c_char;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn mkstemp(path: *mut c_char) -> i32;
+        fn unlink(path: *const c_char) -> i32;
+        fn ftruncate(fd: i32, size: i64) -> i32;
+        fn close(fd: i32) -> i32;
+        fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn munmap(at: *mut u8, len: usize) -> i32;
+    }
+    fn forget(_: usize, _: usize, _: bool) {}
+    pub fn provide(len: usize, less: bool, _: usize) -> Result<(), &'static str> {
+        let mut path = std::env::temp_dir().join("tinydroid-jit.XXXXXX").as_os_str().as_bytes().to_vec();
+        path.push(0);
+        let fd = unsafe { mkstemp(path.as_mut_ptr().cast()) };
+        if fd < 0 { return Err("cannot create Darwin JIT test backing file"); }
+        unsafe {
+            if unlink(path.as_ptr().cast()) != 0 || ftruncate(fd, len as i64) != 0 { close(fd); return Err("cannot size Darwin JIT test backing file"); }
+            let rw = mmap(std::ptr::null_mut(), len, 3, 1, fd, 0);
+            let rx = mmap(std::ptr::null_mut(), len, 5, 1, fd, 0);
+            close(fd);
+            if rw as isize == -1 || rx as isize == -1 {
+                if rw as isize != -1 { munmap(rw, len); }
+                if rx as isize != -1 { munmap(rx, len); }
+                return Err("cannot map Darwin JIT test code");
+            }
+            jit::provide(jit::Space { rw: rw as usize, rx: rx as usize, len, drop: forget, traps: false }, less);
+        }
+        Ok(())
+    }
+    pub fn catch(_: i32) {}
+}
 #[cfg(windows)]
 #[path = "../../../../host/src/win/code.rs"]
 mod code;
@@ -330,6 +365,7 @@ fn counts_that_move() {
 
 /// Memory that is not there, and jumps to nowhere: the same fault at the same instruction with the same registers
 /// The end of a page behind which there is one that belongs to nobody
+#[cfg(not(target_os = "macos"))]
 fn edge() -> u64 {
     #[cfg(unix)]
     extern "C" { fn mmap(a: usize, n: usize, p: i32, f: i32, fd: i32, o: i64) -> usize; fn mprotect(a: usize, n: usize, p: i32) -> i32; }
@@ -341,6 +377,7 @@ fn edge() -> u64 {
     return unsafe { let p = VirtualAlloc(0, 65536, 0x2000, 4); VirtualAlloc(p, 4096, 0x1000, 4); p as u64 + 4096 };
 }
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn faults() {
     let _g = start(false);
     let mut r = Rng(env("SEED", 0x0dd_ba11) | 1);
@@ -568,6 +605,7 @@ fn a_crowd_that_strolls() {
 }
 /// There is so little room that what was made first has to go again and again, while others lead to it and use it: six thousand functions, each of which
 /// goes on with one that lies anywhere else.
+#[cfg(not(target_os = "macos"))]
 fn round_and_round(hands: usize, often: u32) {
     let _g = start(false);
     crowd(hands > 1);
@@ -629,12 +667,16 @@ fn round_and_round(hands: usize, often: u32) {
     crowd(false);
 }
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn little_room() { round_and_round(1, 0); }
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn little_room_and_warming_up() { round_and_round(1, 3); }
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn little_room_for_a_crowd() { round_and_round(4, 0); }
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn little_room_for_a_crowd_that_strolls() { round_and_round(4, 5); }
 /// Which instructions of a library are left to the interpreter? CODE=<file with the bytes of its .text>; each kind once, with how often it is there.
 ///     llvm-objcopy --dump-section .text=/tmp/text libx.so; CODE=/tmp/text cargo test --profile quick -p tinydroid-core left_over -- --ignored --nocapture

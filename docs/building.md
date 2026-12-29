@@ -60,12 +60,29 @@ the upstream recipe above on Linux, including the Tinydroid DEX from
         /path/to/image /path/to/hello.apk target/darwin-smoke
 
 Use the debuggable, DEX-only fixture from `tests/hello` (built with
-`tests/apk.sh`). The smoke test checks that MainActivity was drawn, the screenshot
-has visible color variation, and neither DEX nor ARM64 was translated. It keeps
-its data, screenshot and log together under the chosen output directory.
+`tests/apk.sh`). The smoke test explicitly uses `--no-jit` to check the
+interpreter path: MainActivity is drawn, the screenshot has visible color
+variation, and neither translator ran. It keeps data, screenshot and log
+together under the chosen output directory.
 
-Guest networking, browser serving, native windows, and host fault handling are
-not enabled. Use trusted APKs during this stage. Pass `--adb PORT` to opt into
+For the local browser display, pass `--serve 8080` and open
+`http://127.0.0.1:8080/`. The listener is loopback-only; the page reconnects
+when switching apps. Guest networking is not enabled. Normal Intel macOS builds
+enable the DEX and ARM64 translators after their parity and fault tests.
+Use `--no-jit` to force interpreter execution.
+
+For an AppKit window using the same display in a WKWebView:
+
+    swiftc -swift-version 5 -o target/tinydroid-window host/macos/window.swift
+    target/tinydroid-window target/x86_64-apple-darwin/quick/tinydroid 8080 \
+        /path/to/hello.apk --sys /path/to/image --data ./window-data
+
+Closing the window stops the child runtime. The window uses loopback HTTP only;
+it can optionally be included in the runtime archive. The interpreter recovers from guest
+memory faults at its own access sites; the ARM64 translator recovers translated
+guest load/store faults and leaves unsupported atomics to the interpreter. The host
+validates guest pointers at the syscall boundary, but buffers handed to HLE and JNI code
+are not all validated yet. Use trusted APKs during this stage. Pass `--adb PORT` to opt into
 ADB on `127.0.0.1`; the rule about debuggable apps still applies.
 
 Build the Hello fixture once with `tests/apk.sh` and once with `RELEASE=1` (same
@@ -74,6 +91,20 @@ signing key). To check installation, app switching, logs, and automation:
     tests/darwin-adb.py target/x86_64-apple-darwin/quick/tinydroid \
         /path/to/image /path/to/adb /path/to/hello-debug.apk \
         /path/to/hello-release.apk target/darwin-adb-smoke
+
+### Intel macOS runtime archive
+
+    cargo build --locked --release -p tinydroid --no-default-features --target x86_64-apple-darwin
+    tools/dist-darwin.sh target/x86_64-apple-darwin/release/tinydroid target/tinydroid-macos-intel.tar.gz
+
+To include the AppKit launcher, build it as above and pass
+`target/tinydroid-window` as the third argument to `tools/dist-darwin.sh`.
+
+The archive contains the runtime binary, notices, build/install notes and a
+toolchain-free `smoke.sh` for the destination Mac.
+Extract it on the destination Intel Mac and follow its README. Supply the
+compatible Android 11 runtime image separately; the archive does not include
+an image or an APK. The archive is not Developer ID signed or notarized.
 
 ## Windows
 

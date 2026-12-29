@@ -131,76 +131,101 @@ pub fn register(n: &mut Nats) {
     n.class("Landroid/opengl/ETC1;");
     fn need(vm: &Vm, r: Ref, n: usize) -> NRes {
         if r == 0 { return err("Ljava/lang/IllegalArgumentException;", "buffer == null"); }
-        let left = (vm.get_field(r, "limit") as i64 - vm.get_field(r, "position") as i64) << vm.get_field(r, "_elementSizeShift");
-        if left < n as i64 { return err("Ljava/lang/IllegalArgumentException;", "out's remaining data < needed"); }
+        let (Some(limit), Some(pos)) = (i64::try_from(vm.get_field(r, "limit")).ok(), i64::try_from(vm.get_field(r, "position")).ok()) else { return err("Ljava/lang/IllegalArgumentException;", "Invalid ByteBuffer range"); };
+        let shift = vm.get_field(r, "_elementSizeShift");
+        if limit < pos || shift > 3 { return err("Ljava/lang/IllegalArgumentException;", "Invalid ByteBuffer range"); }
+        let Some(left) = usize::try_from(limit - pos).ok().and_then(|n| n.checked_mul(1usize << shift)) else { return err("Ljava/lang/IllegalArgumentException;", "Invalid ByteBuffer range"); };
+        if left < n { return err("Ljava/lang/IllegalArgumentException;", "out's remaining data < needed"); }
         Ok(super::buf_at(vm, r) as usize as u64)
     }
+    fn input(vm: &Vm, r: Ref, n: usize) -> Result<Vec<u8>, Trap> {
+        let p = need(vm, r, n)?;
+        super::read_guest_buffer(p, n).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Unreadable ETC1 ByteBuffer".into()))
+    }
+    fn output(vm: &Vm, r: Ref, b: &[u8]) -> NRes {
+        let p = need(vm, r, b.len())?;
+        if !super::write_guest_buffer(p, b) { return err("Ljava/lang/IllegalArgumentException;", "Unwritable ETC1 ByteBuffer"); }
+        Ok(0)
+    }
+    fn blank(n: usize) -> Result<Vec<u8>, Trap> {
+        let mut b = Vec::new();
+        if b.try_reserve_exact(n).is_err() { return err("Ljava/lang/OutOfMemoryError;", "ETC1 buffer staging"); }
+        b.resize(n, 0);
+        Ok(b)
+    }
+    fn encoded_len(w: usize, h: usize) -> Option<usize> { w.div_ceil(4).checked_mul(h.div_ceil(4))?.checked_mul(8) }
     n.n("getEncodedDataSize", |_, a| Ok(size(a.u(0), a.u(1)) as u64));
     n.n("formatHeader", |vm, a| {
-        let p = need(vm, a.r(0), HEAD)? as usize as *mut u8;
         let (w, h) = (a.u(1), a.u(2));
+        let (Some(ew), Some(eh)) = (w.checked_add(3).map(|x| x & !3), h.checked_add(3).map(|x| x & !3)) else { return err("Ljava/lang/IllegalArgumentException;", "Invalid ETC1 dimensions"); };
         let mut b = *b"PKM 10\0\0\0\0\0\0\0\0\0\0";
-        for (o, v) in [(8, w + 3 & !3), (10, h + 3 & !3), (12, w), (14, h)] { b[o..o + 2].copy_from_slice(&(v as u16).to_be_bytes()); }
-        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), p, HEAD) };
-        Ok(0)
+        for (o, v) in [(8, ew), (10, eh), (12, w), (14, h)] { b[o..o + 2].copy_from_slice(&(v as u16).to_be_bytes()); }
+        output(vm, a.r(0), &b)
     });
     n.n("isValid", |vm, a| {
-        let p = need(vm, a.r(0), HEAD)? as usize as *const u8;
-        let ok = unsafe { std::slice::from_raw_parts(p, 6) } == b"PKM 10" && be(p, 6) == 0;
-        let (ew, eh, w, h) = (be(p, 8), be(p, 10), be(p, 12), be(p, 14));
+        let b = input(vm, a.r(0), HEAD)?;
+        let be = |o| (b[o] as u32) << 8 | b[o + 1] as u32;
+        let ok = &b[..6] == b"PKM 10" && be(6) == 0;
+        let (ew, eh, w, h) = (be(8), be(10), be(12), be(14));
         Ok((ok && ew >= w && ew - w < 4 && eh >= h && eh - h < 4) as u64)
     });
-    n.n("getWidth", |vm, a| Ok(be(need(vm, a.r(0), HEAD)? as usize as *const u8, 12) as u64));
-    n.n("getHeight", |vm, a| Ok(be(need(vm, a.r(0), HEAD)? as usize as *const u8, 14) as u64));
+    n.n("getWidth", |vm, a| { let b = input(vm, a.r(0), HEAD)?; Ok(((b[12] as u32) << 8 | b[13] as u32) as u64) });
+    n.n("getHeight", |vm, a| { let b = input(vm, a.r(0), HEAD)?; Ok(((b[14] as u32) << 8 | b[15] as u32) as u64) });
     n.n("decodeBlock", |vm, a| {
-        let (i, o) = (need(vm, a.r(0), 8)? as usize as *const u8, need(vm, a.r(1), 48)? as usize as *mut u8);
+        let i = input(vm, a.r(0), 8)?;
         let mut px = [0u32; 16];
-        etc::colour(unsafe { std::slice::from_raw_parts(i, 8) }, false, &mut px);
-        for (k, v) in px.iter().enumerate() { unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), o.add(k * 3), 3) }; }
-        Ok(0)
+        etc::colour(&i, false, &mut px);
+        let mut o = blank(48)?;
+        for (k, v) in px.iter().enumerate() { o[k * 3..k * 3 + 3].copy_from_slice(&v.to_le_bytes()[..3]); }
+        output(vm, a.r(1), &o)
     });
     n.n("encodeBlock", |vm, a| {
-        let (i, o) = (need(vm, a.r(0), 48)? as usize as *const u8, need(vm, a.r(2), 8)? as usize as *mut u8);
-        let px = std::array::from_fn(|k| std::array::from_fn(|c| unsafe { *i.add(k * 3 + c) } as i32));
+        let i = input(vm, a.r(0), 48)?;
+        let px = std::array::from_fn(|k| std::array::from_fn(|c| i[k * 3 + c] as i32));
         let b = encode(&px, a.u(1));
-        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), o, 8) };
-        Ok(0)
+        output(vm, a.r(2), &b)
     });
     // in, out, width, height, bytes of a pixel, bytes of a row
     n.n("decodeImage", |vm, a| {
         let (w, h, size_px, stride) = (a.u(2) as usize, a.u(3) as usize, a.u(4) as usize, a.u(5) as usize);
-        if !(2..=3).contains(&size_px) || stride < w * size_px { return err("Ljava/lang/IllegalArgumentException;", "pixelSize/stride"); }
-        let (i, o) = (need(vm, a.r(0), size(w as u32, h as u32) as usize)? as usize as *const u8, need(vm, a.r(1), stride * h)? as usize as *mut u8);
-        let row = (w + 3) / 4;
+        if !(2..=3).contains(&size_px) || w.checked_mul(size_px).is_none_or(|n| stride < n) { return err("Ljava/lang/IllegalArgumentException;", "pixelSize/stride"); }
+        let (Some(encoded), Some(out_len)) = (encoded_len(w, h), stride.checked_mul(h)) else { return err("Ljava/lang/IllegalArgumentException;", "Invalid ETC1 dimensions"); };
+        let i = input(vm, a.r(0), encoded)?;
+        let mut o = blank(out_len)?;
+        let row = w.div_ceil(4);
         for y in (0..h).step_by(4) { for x in (0..w).step_by(4) {
             let mut px = [0u32; 16];
-            etc::colour(unsafe { std::slice::from_raw_parts(i.add((y / 4 * row + x / 4) * 8), 8) }, false, &mut px);
+            let at = (y / 4 * row + x / 4) * 8;
+            etc::colour(&i[at..at + 8], false, &mut px);
             for v in 0..(h - y).min(4) { for u in 0..(w - x).min(4) {
                 let p = px[v * 4 + u];
-                let q = unsafe { o.add((y + v) * stride + (x + u) * size_px) };
-                if size_px == 3 { unsafe { std::ptr::copy_nonoverlapping(p.to_le_bytes().as_ptr(), q, 3) }; }
-                else { let s = (p >> 3 & 31) << 11 | (p >> 10 & 63) << 5 | p >> 19 & 31; unsafe { (q as *mut u16).write_unaligned(s as u16) }; }
+                let at = (y + v) * stride + (x + u) * size_px;
+                if size_px == 3 { o[at..at + 3].copy_from_slice(&p.to_le_bytes()[..3]); }
+                else { let s = (p >> 3 & 31) << 11 | (p >> 10 & 63) << 5 | p >> 19 & 31; o[at..at + 2].copy_from_slice(&(s as u16).to_le_bytes()); }
             } }
         } }
-        Ok(0)
+        output(vm, a.r(1), &o)
     });
     // in, width, height, bytes of a pixel, bytes of a row, out
     n.n("encodeImage", |vm, a| {
         let (w, h, size_px, stride) = (a.u(1) as usize, a.u(2) as usize, a.u(3) as usize, a.u(4) as usize);
-        if !(2..=3).contains(&size_px) || stride < w * size_px { return err("Ljava/lang/IllegalArgumentException;", "pixelSize/stride"); }
-        let (i, o) = (need(vm, a.r(0), stride * h)? as usize as *const u8, need(vm, a.r(5), size(w as u32, h as u32) as usize)? as usize as *mut u8);
-        let row = (w + 3) / 4;
+        if !(2..=3).contains(&size_px) || w.checked_mul(size_px).is_none_or(|n| stride < n) { return err("Ljava/lang/IllegalArgumentException;", "pixelSize/stride"); }
+        let (Some(in_len), Some(encoded)) = (stride.checked_mul(h), encoded_len(w, h)) else { return err("Ljava/lang/IllegalArgumentException;", "Invalid ETC1 dimensions"); };
+        let i = input(vm, a.r(0), in_len)?;
+        let mut o = blank(encoded)?;
+        let row = w.div_ceil(4);
         for y in (0..h).step_by(4) { for x in (0..w).step_by(4) {
             let (mut px, mut mask) = ([[0i32; 3]; 16], 0);
             for v in 0..(h - y).min(4) { for u in 0..(w - x).min(4) {
-                let q = unsafe { i.add((y + v) * stride + (x + u) * size_px) };
+                let at = (y + v) * stride + (x + u) * size_px;
                 mask |= 1 << (v * 4 + u);
-                px[v * 4 + u] = if size_px == 3 { std::array::from_fn(|c| unsafe { *q.add(c) } as i32) } else { let s = unsafe { (q as *const u16).read_unaligned() } as i32; let (r, g, b) = (s >> 11, s >> 5 & 63, s & 31); [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2] };
+                px[v * 4 + u] = if size_px == 3 { std::array::from_fn(|c| i[at + c] as i32) } else { let s = u16::from_le_bytes([i[at], i[at + 1]]) as i32; let (r, g, b) = (s >> 11, s >> 5 & 63, s & 31); [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2] };
             } }
             let b = encode(&px, mask);
-            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), o.add((y / 4 * row + x / 4) * 8), 8) };
+            let at = (y / 4 * row + x / 4) * 8;
+            o[at..at + 8].copy_from_slice(&b);
         } }
-        Ok(0)
+        output(vm, a.r(5), &o)
     });
 }
 #[cfg(test)]

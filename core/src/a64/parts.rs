@@ -17,6 +17,57 @@ type Fonts = (Vec<Font>, usize);
 struct Matcher { weight: u16, italic: bool, all: Vec<Font> }
 fn of<T>(h: u64) -> &'static mut T { unsafe { &mut *(h as usize as *mut T) } }
 fn done<T>(h: u64) -> NRes { if h != 0 && h != NONE { unsafe { drop(Box::from_raw(h as usize as *mut T)); } } Ok(0) }
+#[doc(hidden)]
+pub fn read_native_pair(p: u64) -> Result<[u8; 2], Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { let b = super::jni::read_native_buffer(p, 2).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native configuration string".into()))?; Ok([b[0], b[1]]) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Ok(unsafe { (p as usize as *const [u8; 2]).read_unaligned() }) }
+}
+#[doc(hidden)]
+pub fn read_native_cstr(p: u64) -> Result<String, Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::read_native_string(p).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native font family string".into())) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { Ok(unsafe { cstr(p) }) }
+}
+#[doc(hidden)]
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub fn read_native_utf16(p: u64, n: usize) -> Result<Vec<u16>, Trap> {
+    { super::trap::read_utf16(p, n).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native font text buffer".into())) }
+}
+#[doc(hidden)]
+pub fn read_native_log_message(p: u64) -> Result<(i32, String, String), Trap> {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    {
+        let field = |off: u64, n: usize| p.checked_add(off).and_then(|at| super::jni::read_native_buffer(at, n)).ok_or_else(|| Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native log message".into()));
+        let prio = i32::from_le_bytes(field(12, 4)?.try_into().unwrap());
+        let tag = u64::from_le_bytes(field(16, 8)?.try_into().unwrap());
+        let message = u64::from_le_bytes(field(40, 8)?.try_into().unwrap());
+        let tag = if tag == 0 { String::new() } else { read_native_cstr(tag)? };
+        Ok((prio, tag, read_native_cstr(message)?))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    {
+        let (tag, message) = unsafe { (r64(p + 16), r64(p + 40)) };
+        let (tag, message) = unsafe { (if tag == 0 { String::new() } else { cstr(tag) }, cstr(message)) };
+        Ok((r32(p + 12) as i32, tag, message))
+    }
+}
+#[doc(hidden)]
+pub fn write_native_u32(p: u64, v: u32) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::write_native_buffer(p, &v.to_le_bytes()) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { super::proc::w32(p, v); true }
+}
+#[doc(hidden)]
+pub fn write_native_u64(p: u64, v: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    { super::jni::write_native_buffer(p, &v.to_le_bytes()) }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+    { super::proc::w64(p, v); true }
+}
 fn fonts(vm: &mut Vm) -> Vec<Font> {
     let s = String::from_utf8(crate::fw::text::xml(vm).unwrap_or_default()).unwrap_or_default();
     let of = |l: &str, k: &str| l.split_once(&format!(" {k}=\"")).and_then(|x| Some(x.1.split_once('"')?.0.to_string()));
@@ -56,8 +107,13 @@ pub fn functions(r: &mut dyn Table) {
     for n in ["AFontMatcher_setLocales", "AFontMatcher_setFamilyVariant"] { r.f(n, |_, _| Ok(0)); }
     // (matcher, family, text, its length, for how much of it that font is)
     r.f("AFontMatcher_match", |vm, c| {
-        let (m, family) = (of::<Matcher>(x!(c, 0)), if x!(c, 1) == 0 { String::new() } else { unsafe { cstr(x!(c, 1)) } });
-        let t = if x!(c, 2) == 0 { &[] } else { unsafe { std::slice::from_raw_parts(x!(c, 2) as usize as *const u16, x!(c, 3) as u32 as usize) } };
+        let p = x!(c, 1);
+        let (m, family) = (of::<Matcher>(x!(c, 0)), if p == 0 { String::new() } else { read_native_cstr(p)? });
+        let p = x!(c, 2);
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let t = if p == 0 { Vec::new() } else { read_native_utf16(p, x!(c, 3) as u32 as usize)? };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let t = if p == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p as usize as *const u16, x!(c, 3) as u32 as usize) } };
         // a script for which the image has no font has one of this computer: that one is for as much of the text as is in this script
         let one = |k: u32| vm.ext.fw.shaper.fallback.iter().filter(|f| f.0.iter().any(|r| (r.0..=r.1).contains(&k))).find_map(|f| m.all.iter().position(|x| !x.script.is_empty() && x.script == f.2));
         let (mut first, mut len) = (None, 0);
@@ -67,7 +123,7 @@ pub fn functions(r: &mut dyn Table) {
             if *first.get_or_insert(s) != s { break; }
             len += k.len_utf16() as u32;
         }
-        if x!(c, 4) != 0 { w32(x!(c, 4), len); }
+        if x!(c, 4) != 0 && !write_native_u32(x!(c, 4), len) { return Err(Trap::New("Ljava/lang/IllegalArgumentException;", "Invalid native font match length pointer".into())); }
         let name = if m.all.iter().any(|f| f.family == family) { &family[..] } else { "sans-serif" };
         let f = first.flatten().map(|i| &m.all[i]).or_else(|| m.all.iter().filter(|f| f.family == name).min_by_key(|f| (f.italic != m.italic, f.weight.abs_diff(m.weight)))).or(m.all.first());
         Ok(f.map_or(0, |f| crate::handle(f.clone())))
@@ -75,8 +131,8 @@ pub fn functions(r: &mut dyn Table) {
 
     // ---- configurations ----
     fn cfg(h: u64) -> &'static mut Config { of(h) }
-    r.f("AConfiguration_setLanguage", |_, c| { cfg(x!(c, 0)).lang = if x!(c, 1) == 0 { [0; 2] } else { unsafe { *(x!(c, 1) as usize as *const [u8; 2]) } }; Ok(0) });
-    r.f("AConfiguration_setCountry", |_, c| { cfg(x!(c, 0)).country = if x!(c, 1) == 0 { [0; 2] } else { unsafe { *(x!(c, 1) as usize as *const [u8; 2]) } }; Ok(0) });
+    r.f("AConfiguration_setLanguage", |_, c| { let p = x!(c, 1); cfg(x!(c, 0)).lang = if p == 0 { [0; 2] } else { read_native_pair(p)? }; Ok(0) });
+    r.f("AConfiguration_setCountry", |_, c| { let p = x!(c, 1); cfg(x!(c, 0)).country = if p == 0 { [0; 2] } else { read_native_pair(p)? }; Ok(0) });
     macro_rules! bits { ($($n:expr, $f:ident, $at:expr, $k:expr;)*) => { $(r.f($n, |_, c| { let v = x!(c, 1) as u8; let g = cfg(x!(c, 0)); g.$f = g.$f & !($k << $at) | (v & $k) << $at; Ok(0) });)* } }
     bits! { "AConfiguration_setKeysHidden", iflags, 0, 3; "AConfiguration_setNavHidden", iflags, 2, 3; "AConfiguration_setScreenSize", layout, 0, 15; "AConfiguration_setScreenLong", layout, 4, 3; "AConfiguration_setLayoutDirection", layout, 6, 3;
         "AConfiguration_setUiModeType", uimode, 0, 15; "AConfiguration_setUiModeNight", uimode, 4, 3; "AConfiguration_setScreenRound", layout2, 0, 3; }
@@ -88,7 +144,7 @@ pub fn functions(r: &mut dyn Table) {
     // ---- the log ----
     // {how large this is, which log, how important, tag, file, line, message}
     for n in ["__android_log_write_log_message", "__android_log_logd_logger", "__android_log_stderr_logger"] {
-        r.f(n, |vm, c| { let p = x!(c, 0); let (t, m) = (r64(p + 16), r64(p + 40)); let (t, m) = unsafe { (if t == 0 { String::new() } else { cstr(t) }, cstr(m)) }; vm.log(r32(p + 12) as i32, &t, &m); Ok(0) });
+        r.f(n, |vm, c| { let (prio, t, m) = read_native_log_message(x!(c, 0))?; vm.log(prio, &t, &m); Ok(0) });
     }
     // the one that is asked for when nobody has said anything is ANDROID_LOG_DEFAULT
     r.f("__android_log_set_minimum_priority", |vm, c| { let was = vm.proc().least; vm.proc().least = x!(c, 0) as i32; Ok(if was == 0 { 1 } else { was } as u64) });
@@ -104,9 +160,9 @@ pub fn functions(r: &mut dyn Table) {
     r.f("ACameraManager_create", |_, _| Ok(NONE));
     for n in ["ACameraManager_delete", "ACameraManager_deleteCameraIdList", "ACameraManager_registerAvailabilityCallback", "ACameraManager_unregisterAvailabilityCallback", "ACameraManager_registerExtendedAvailabilityCallback", "ACameraManager_unregisterExtendedAvailabilityCallback", "ACameraMetadata_free"] { r.f(n, |_, _| Ok(0)); }
     // {how many, their names}
-    r.f("ACameraManager_getCameraIdList", |_, c| { static EMPTY: [u64; 3] = [0; 3]; w64(x!(c, 1), &EMPTY as *const _ as usize as u64); Ok(0) });
-    r.f("ACameraManager_getCameraCharacteristics", |_, c| { w64(x!(c, 2), 0); Ok(NO_CAMERA) });
-    r.f("ACameraManager_openCamera", |_, c| { w64(x!(c, 3), 0); Ok(NO_CAMERA) });
-    r.f("ACaptureSessionOutputContainer_create", |_, c| { w64(x!(c, 0), 0); Ok(NO_CAMERA) });
-    for n in ["ACaptureSessionOutput_create", "ACaptureSessionSharedOutput_create", "ACameraOutputTarget_create"] { r.f(n, |_, c| { w64(x!(c, 1), 0); Ok(NO_CAMERA) }); }
+    r.f("ACameraManager_getCameraIdList", |_, c| { static EMPTY: [u64; 3] = [0; 3]; let ok = write_native_u64(x!(c, 1), &EMPTY as *const _ as usize as u64); Ok(if ok { 0 } else { NO_CAMERA }) });
+    r.f("ACameraManager_getCameraCharacteristics", |_, c| { let _ = write_native_u64(x!(c, 2), 0); Ok(NO_CAMERA) });
+    r.f("ACameraManager_openCamera", |_, c| { let _ = write_native_u64(x!(c, 3), 0); Ok(NO_CAMERA) });
+    r.f("ACaptureSessionOutputContainer_create", |_, c| { let _ = write_native_u64(x!(c, 0), 0); Ok(NO_CAMERA) });
+    for n in ["ACaptureSessionOutput_create", "ACaptureSessionSharedOutput_create", "ACameraOutputTarget_create"] { r.f(n, |_, c| { let _ = write_native_u64(x!(c, 1), 0); Ok(NO_CAMERA) }); }
 }

@@ -79,7 +79,15 @@ pub fn register(n: &mut Nats) {
     n.class("Landroid/graphics/ImageDecoder;");
     n.n("nCreate(JZLandroid/graphics/ImageDecoder$Source;)Landroid/graphics/ImageDecoder;", |vm, a| { let s = unsafe { &mut *(a.j(0) as usize as *mut super::assets::Asset) }; s.pos = 0; let mut v = vec![0; s.size as usize]; s.read(&mut v); decoder(vm, v, a.r(3), 0) });
     n.n("nCreate([BIIZLandroid/graphics/ImageDecoder$Source;)Landroid/graphics/ImageDecoder;", |vm, a| { let v = vm.cut(a.r(0), a.u(1), a.u(2))?.to_vec(); decoder(vm, v, a.r(4), 0) });
-    n.n("nCreate(Ljava/nio/ByteBuffer;IIZLandroid/graphics/ImageDecoder$Source;)Landroid/graphics/ImageDecoder;", |vm, a| { let p = super::buf_at(vm, a.r(0)); let v = unsafe { std::slice::from_raw_parts(p, (a.i(2) - a.i(1)).max(0) as usize) }.to_vec(); decoder(vm, v, a.r(4), 0) });
+    n.n("nCreate(Ljava/nio/ByteBuffer;IIZLandroid/graphics/ImageDecoder$Source;)Landroid/graphics/ImageDecoder;", |vm, a| {
+        let n = a.i(2).saturating_sub(a.i(1)).max(0) as usize;
+        let p = super::buf_at(vm, a.r(0));
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let Some(v) = super::read_guest_buffer(p as u64, n) else { return err("Ljava/lang/IllegalArgumentException;", "Unreadable ImageDecoder ByteBuffer"); };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "macos")))]
+        let v = unsafe { std::slice::from_raw_parts(p, n) }.to_vec();
+        decoder(vm, v, a.r(4), 0)
+    });
     n.n("nCreate(Ljava/io/FileDescriptor;ZLandroid/graphics/ImageDecoder$Source;)Landroid/graphics/ImageDecoder;", |vm, a| { let v = super::pict::file(vm, a.r(0))?; decoder(vm, v, a.r(2), 0) });
     n.n("nCreate(Ljava/io/InputStream;[BZLandroid/graphics/ImageDecoder$Source;)Landroid/graphics/ImageDecoder;", |vm, a| super::pict::slurp(vm, a.r(0), a.r(1), &[a.r(3)], 1, |vm, d, st, e| decoder(vm, d, st[0], e)));
     n.n("nClose", |vm, a| { let g = dc(a.j(0)).thrown; if g != 0 { vm.drop_global(g); } crate::free::<Dec>(a.j(0)); Ok(0) });

@@ -14,9 +14,9 @@ echo "Smoke artifacts: $PWD"
 script='until MainActivity 20000'
 if [ -n "${5:-}" ]; then script="$script; views"; fi
 script="$script; shot hello.png; jit; cold"
-# Try to enable both translators; the Darwin host must ignore these requests.
+# Keep the interpreter gate explicit even though normal Darwin builds enable the ARM64 JIT.
 if TINYDROID_JIT=1 TINYDROID_DEX=all "$bin" "$apk" --sys "$image" --data "$PWD/data" --log 2 \
-    --script "$script" > hello.log 2>&1; then
+    --no-jit --script "$script" > hello.log 2>&1; then
     cat hello.log
 else
     rc=$?
