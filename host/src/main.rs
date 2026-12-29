@@ -428,7 +428,22 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     web::home(&o.data, o.cfg.locale.split(',').next().unwrap_or(""), if o.cfg.net { o.proxy.as_deref() } else { Some("") });
     let t0 = std::time::Instant::now() - std::time::Duration::from_secs_f64(o.age);
     let sound = std::rc::Rc::new(std::cell::RefCell::new(Sound::default()));
-    let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { let listener = serve::Serve::new(p)?; println!("http://localhost:{p}/"); listener } }), None => None };
+    let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => {
+        let listener = serve::Serve::new(p)?;
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("TINYDROID_WINDOW_CLIPBOARD").is_some() {
+            let dir = std::path::Path::new(&o.data).join("data/system");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(dir) = dir.canonicalize() {
+                    use std::os::unix::ffi::OsStrExt;
+                    let path: String = dir.as_os_str().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                    println!("tinydroid-clipboard {path}");
+                }
+            }
+        }
+        println!("http://localhost:{p}/");
+        listener
+    } }), None => None };
     let page = page.map(|mut w| { w.data = o.data.clone(); std::rc::Rc::new(std::cell::RefCell::new(w)) });
     let view = match &page { Some(w) => View::Page(w.clone(), (o.cfg.w, o.cfg.h)), #[cfg(windows)] None if o.window => View::Window, None => View::Nowhere };
     let host = Box::new(H { data: o.data.clone(), shelf: None, t0, seen: Default::default(), quiet: o.quiet, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: sound.clone(), view, fonts: Default::default() });
