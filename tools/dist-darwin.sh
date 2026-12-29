@@ -56,7 +56,7 @@ From this directory, with a trusted Hello APK and a writable current directory:
 The script records the OS version, runtime and APK hashes, first frame and
 screenshot. Use the same command on the destination Intel Mac and retain
 its output. For the local browser display run tinydroid with --serve 8080 and
-open http://127.0.0.1:8080/. Guest networking is not included.
+open http://127.0.0.1:8080/. Add --net to let guest apps use the host network.
 If this archive includes the AppKit launcher:
 
   ./tinydroid-window ./tinydroid 8080 /path/to/hello.apk --sys /path/to/image --data ./window-data

@@ -322,8 +322,8 @@ fn main() {
     let _ = jit;
     #[cfg(target_os = "macos")]
     {
-        if o.cfg.net || o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() || o.serve == Some(0) {
-            eprintln!("Darwin supports headless execution, loopback ADB and --serve with a nonzero port; guest networking and inherited browser descriptors are unsupported.");
+        if o.program || !o.share.is_empty() || o.link.is_some() || o.fds.is_some() || o.serve == Some(0) {
+            eprintln!("Darwin supports headless execution, guest networking, loopback ADB and --serve with a nonzero port; inherited browser descriptors are unsupported.");
             std::process::exit(2);
         }
     }

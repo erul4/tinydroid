@@ -64,10 +64,10 @@ pub fn game(_: bool) {}
 pub fn crowd() {}
 pub fn inherit(s: sock::Sock) { unsafe { libc::fcntl(s, libc::F_SETFD, 0); } }
 
-/// The guest expects Linux errno values, not the host's BSD numbering.
+/// The guest expects Linux errno values, with zero still meaning success.
 pub fn errno(e: i32) -> i32 {
     match e {
-        1..=10 | 12..=34 => e,
+        0..=10 | 12..=34 => e,
         libc::EAGAIN => 11, libc::EDEADLK => 35, libc::ENAMETOOLONG => 36,
         libc::ENOLCK => 37, libc::ENOSYS => 38, libc::ENOTEMPTY => 39, libc::ELOOP => 40,
         libc::ENOTSOCK => 88, libc::EDESTADDRREQ => 89, libc::EMSGSIZE => 90, libc::EPROTOTYPE => 91,
@@ -94,6 +94,25 @@ pub mod link {
 mod tests {
     use super::fs::HostFs;
     use tinydroid_core::vfs::{Fs, EEXIST, O_CREAT, O_EXCL};
+
+    #[test]
+    fn tcp_connect_completion() {
+        use super::sock;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = sock::open(false).unwrap();
+        let started = sock::connect(fd, ([127, 0, 0, 1], listener.local_addr().unwrap().port()));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let completed = loop {
+            let result = sock::connected(fd);
+            if result.is_some() || std::time::Instant::now() >= until { break result; }
+            sock::wait(&[(fd, true)], 10_000_000);
+        };
+        sock::close(fd);
+        assert!(matches!(started, Ok(()) | Err(115)), "{started:?}");
+        assert_eq!(completed, Some(0));
+        assert_eq!(super::errno(libc::EIO), 5);
+        assert_eq!(super::errno(libc::ECONNREFUSED), 111);
+    }
 
     #[test]
     fn guest_open_flags_and_mappings() {
